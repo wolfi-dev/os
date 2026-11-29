@@ -1,7 +1,7 @@
 package:
   name: qemu
   version: "11.1.4"
-  epoch: 0 # split data/tools/dev out of the main package; drop unbuilt-target firmware
+  epoch: 1 # add edk2-aarch64-compact; split data/tools/dev out of the main package; drop unbuilt-target firmware
   description: "fast processor emulator"
   copyright:
     - license: GPL-2.0
@@ -475,7 +475,8 @@ subpackages:
         # (both emulators, conflicting files) over libslirp
         - libslirp
         - ${{package.name}}-ipxe
-        - ${{package.name}}-edk2-aarch64
+        # satisfied by the raw or the compact firmware; raw wins by default
+        - qemu-edk2-aarch64-firmware
         # modules must match the exact build they were compiled with
         - ${{package.name}}-modules=${{package.full-version}}
     pipeline:
@@ -499,6 +500,20 @@ subpackages:
               fi
             done
             echo "PASS: qemu-system-aarch64 alone does not pull x86_64"
+        - name: "resolves the raw aarch64 firmware by provider priority"
+          runs: |
+            set -euo pipefail
+            for f in /usr/share/qemu/edk2-aarch64-code.fd /usr/share/qemu/firmware/60-edk2-aarch64.json; do
+              if [ ! -e "$f" ]; then
+                echo "FAIL: $f missing; raw firmware not selected"
+                exit 1
+              fi
+            done
+            if [ -e /usr/share/qemu/edk2-aarch64-code.qcow2 ]; then
+              echo "FAIL: compact firmware selected over raw"
+              exit 1
+            fi
+            echo "PASS: raw aarch64 firmware is the default provider"
         - uses: test/tw/ver-check
           with:
             bins: qemu-system-aarch64
@@ -536,8 +551,97 @@ subpackages:
               -object memory-backend-ram,id=mem0,size=64M,host-nodes=0,policy=bind,prealloc=on,prealloc-context=tc0
             echo "PASS: thread-context pinned and memory backend bound to host node 0"
 
+  # must stay before ${{package.name}}-edk2-aarch64: that one moves the raw
+  # files out of destdir
+  - name: ${{package.name}}-edk2-aarch64-compact
+    description: "QEMU built edk2 files for aarch64 as qcow2 (small)"
+    dependencies:
+      provider-priority: 5
+      provides:
+        - qemu-edk2-aarch64-firmware=${{package.full-version}}
+    pipeline:
+      - runs: |
+          set -euo pipefail
+          share="${{targets.subpkgdir}}"/usr/share/qemu
+          mkdir -p "$share"/firmware
+          qemu_img="$PWD"/build/qemu/qemu-img
+          src="${{targets.destdir}}"/usr/share/qemu
+          "$qemu_img" convert -f raw -O qcow2 "$src"/edk2-aarch64-code.fd "$share"/edk2-aarch64-code.qcow2
+          "$qemu_img" convert -f raw -O qcow2 "$src"/edk2-arm-vars.fd "$share"/edk2-aarch64-vars.qcow2
+
+          # a different name from 60-edk2-aarch64.json avoids a file conflict;
+          # upstream points nvram-template at edk2-arm-vars.fd, not shipped
+          sed -e 's|/usr/share/qemu/edk2-aarch64-code.fd|/usr/share/qemu/edk2-aarch64-code.qcow2|' \
+              -e 's|/usr/share/qemu/edk2-arm-vars.fd|/usr/share/qemu/edk2-aarch64-vars.qcow2|' \
+              -e 's|"format": *"raw"|"format": "qcow2"|' \
+              "$src"/firmware/60-edk2-aarch64.json \
+              > "$share"/firmware/59-edk2-aarch64-compact.json
+          grep -q edk2-aarch64-code.qcow2 "$share"/firmware/59-edk2-aarch64-compact.json
+          grep -q edk2-aarch64-vars.qcow2 "$share"/firmware/59-edk2-aarch64-compact.json
+          ! grep -q '"raw"' "$share"/firmware/59-edk2-aarch64-compact.json
+    test:
+      environment:
+        contents:
+          packages:
+            - jq
+            - ${{package.name}}-utils
+            - ${{package.name}}-system-aarch64
+      pipeline:
+        - uses: test/tw/contains-files
+          with:
+            files: |
+              /usr/share/qemu/edk2-aarch64-code.qcow2
+              /usr/share/qemu/edk2-aarch64-vars.qcow2
+              /usr/share/qemu/firmware/59-edk2-aarch64-compact.json
+        - name: "files are small qcow2 images of 64 MiB"
+          runs: |
+            set -euo pipefail
+            for f in code vars; do
+              p=/usr/share/qemu/edk2-aarch64-$f.qcow2
+              qemu-img info "$p" | grep -q "file format: qcow2"
+              [ "$(qemu-img info --output=json "$p" | jq -r '.["virtual-size"]')" -eq 67108864 ]
+              [ "$(stat -c %s "$p")" -lt 8388608 ]
+            done
+            echo "PASS: compact firmware is qcow2, 64 MiB virtual, under 8 MiB"
+        - name: "descriptor names the qcow2 files"
+          runs: |
+            set -euo pipefail
+            d=/usr/share/qemu/firmware/59-edk2-aarch64-compact.json
+            for k in executable nvram-template; do
+              [ "$(jq -r ".mapping[\"$k\"].format" $d)" = qcow2 ]
+              f=$(jq -r ".mapping[\"$k\"].filename" $d)
+              case "$f" in *.qcow2) ;; *) echo "FAIL: $k $f"; exit 1;; esac
+              [ -f "$f" ] || { echo "FAIL: $f missing"; exit 1; }
+            done
+            # only the compact firmware is installed here, so the virtual
+            # dependency of qemu-system-aarch64 was satisfied by it
+            [ ! -e /usr/share/qemu/edk2-aarch64-code.fd ] || { echo "FAIL: raw firmware installed"; exit 1; }
+            echo "PASS: descriptor is consistent"
+        - name: "edk2 from the compact descriptor boots to the UEFI boot manager"
+          runs: |
+            set -euo pipefail
+            d=/usr/share/qemu/firmware/59-edk2-aarch64-compact.json
+            code=$(jq -r '.mapping.executable.filename' $d)
+            cp "$(jq -r '.mapping["nvram-template"].filename' $d)" vars.qcow2
+            timeout 300 qemu-system-aarch64 -machine virt -cpu max -m 512M -nodefaults \
+              -display none -serial file:edk2.log -no-reboot \
+              -drive if=pflash,format=qcow2,readonly=on,file="$code" \
+              -drive if=pflash,format=qcow2,file=vars.qcow2 &
+            pid=$!
+            for i in $(seq 1 290); do
+              grep -qa "BdsDxe" edk2.log 2>/dev/null && break
+              sleep 1
+            done
+            kill $pid 2>/dev/null || true
+            grep -qa "BdsDxe" edk2.log || { echo "FAIL: no UEFI boot manager output"; cat edk2.log; exit 1; }
+            echo "PASS: compact edk2 aarch64 reached BdsDxe"
+
   - name: ${{package.name}}-edk2-aarch64
     description: "QEMU built edk2 files for aarch64"
+    dependencies:
+      provider-priority: 10
+      provides:
+        - qemu-edk2-aarch64-firmware=${{package.full-version}}
     pipeline:
       - runs: |
           # This is the equivalent to QEMU_EFI.fd

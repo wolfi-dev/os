@@ -1,7 +1,7 @@
 package:
   name: curl
   version: "8.23.0"
-  epoch: 4 # rebuild to publish curl-source
+  epoch: 5 # add libcurl-minimal
   description: "URL retrieval utility and library"
   copyright:
     - license: MIT
@@ -65,6 +65,11 @@ pipeline:
       repository: https://github.com/curl/curl.git
       tag: curl-${{vars.mangled-package-version}}
       expected-commit: 3163ec065643ba20709f190111f42c3e1fe95273
+
+  # the minimal libcurl build copies this tree: put any patch step above this one
+  - runs: |
+      mkdir minimal
+      tar -c --exclude=./.git --exclude=./minimal --exclude=./melange-out . | tar -x -C minimal
 
   - uses: autoconf/configure
     with:
@@ -174,7 +179,7 @@ subpackages:
     description: "curl library (openssl backend)"
     dependencies:
       # raise the priority here so this beats rustls
-      # TODO: revert this to "5" once rustls is fixed.
+      # TODO(mattmoor https://github.com/wolfi-dev/os/pull/6709): revert this to "5" once rustls is fixed.
       provider-priority: 15
       provides:
         - libcurl-abi=${{package.version}}
@@ -189,6 +194,138 @@ subpackages:
           with:
             virtual-pkg-name: "libcurl-abi"
             real-pkg-name: "${{subpkg.name}}"
+
+  - name: "libcurl-minimal"
+    description: "curl library (openssl backend), HTTP and HTTPS only"
+    dependencies:
+      # below libcurl-openssl4, including the "5" it is to revert to, so libcurl-abi keeps resolving to the full library
+      provider-priority: 1
+      provides:
+        - libcurl-abi=${{package.version}}
+    pipeline:
+      - uses: autoconf/configure
+        working-directory: minimal
+        with:
+          opts: |
+            --enable-ipv6 \
+            --enable-unix-sockets \
+            --with-openssl \
+            --without-rustls \
+            --with-zlib \
+            --with-brotli \
+            --with-nghttp2 \
+            --with-pic \
+            --disable-ldap \
+            --disable-ldaps \
+            --disable-ftp \
+            --disable-file \
+            --disable-dict \
+            --disable-telnet \
+            --disable-tftp \
+            --disable-gopher \
+            --disable-mqtt \
+            --disable-pop3 \
+            --disable-imap \
+            --disable-smtp \
+            --disable-rtsp \
+            --without-gssapi \
+            --disable-kerberos-auth \
+            --disable-negotiate-auth \
+            --disable-ntlm \
+            --without-nghttp3 \
+            --without-ngtcp2 \
+            --without-libpsl \
+            --without-libidn2 \
+            --without-libssh2 \
+            --without-zstd \
+            --disable-ares \
+            --disable-manual \
+            --disable-static \
+            $([ -d /usr/lib/oldglibc ] && echo ac_cv_func_getpass_r='no' ac_cv_header_stdatomic_h='no')
+      - uses: autoconf/make
+        working-directory: minimal/lib
+        with:
+          opts: libcurl.la CPPFLAGS="$CPPFLAGS -DOPENSSL_NO_ENGINE -D_GNU_SOURCE"
+      - working-directory: minimal/lib
+        runs: |
+          mkdir -p "${{targets.subpkgdir}}"/usr/lib
+          cp -P .libs/libcurl.so.4* "${{targets.subpkgdir}}"/usr/lib/
+      - uses: strip
+    test:
+      environment:
+        contents:
+          packages:
+            - ca-certificates-bundle
+            - curl
+            - openssl-${{vars.openssl-version}}
+            - posix-libc-utils
+            - python3
+            - wait-for-it
+      pipeline:
+        - uses: test/tw/ldd-check
+        - uses: test/virtualpackage
+          with:
+            virtual-pkg-name: "libcurl-abi"
+            real-pkg-name: "${{subpkg.name}}"
+        - name: curl runs on the minimal library
+          runs: |
+            curl --version
+            features=$(curl --version | grep '^Features:')
+            protocols=$(curl --version | grep '^Protocols:')
+            for f in HTTP2 HTTPS-proxy SSL brotli libz; do
+              echo "$features" | grep -w -- "$f"
+            done
+            # a negated command never trips errexit, so fail explicitly
+            for f in HTTP3 GSS-API Kerberos SPNEGO PSL IDN NTLM; do
+              if echo "$features" | grep -w -- "$f"; then
+                echo "unexpected feature: $f"
+                exit 1
+              fi
+            done
+            for p in http https; do
+              echo "$protocols" | grep -w -- "$p"
+            done
+            for p in ldap ldaps ftp ftps file dict telnet tftp gopher gophers mqtt mqtts pop3 pop3s imap imaps smtp smtps rtsp; do
+              if echo "$protocols" | grep -w -- "$p"; then
+                echo "unexpected protocol: $p"
+                exit 1
+              fi
+            done
+        - name: libcurl loads none of the optional protocol stacks
+          runs: |
+            ldd /usr/lib/libcurl.so.4
+            for lib in libldap liblber libsasl2 libsqlite3 libkrb5 libgssapi_krb5 libngtcp2 libnghttp3 libpsl libidn2; do
+              if ldd /usr/lib/libcurl.so.4 | grep "$lib"; then
+                echo "unexpected library: $lib"
+                exit 1
+              fi
+            done
+        - name: HTTP and HTTPS fetches
+          runs: |
+            mkdir -p www
+            echo "Hello, Linky!" > www/hello
+            python3 -m http.server 8080 --bind 127.0.0.1 --directory www &
+            http_server=$!
+            wait-for-it localhost:8080
+            curl -fsS http://localhost:8080/hello | grep -F "Hello, Linky!"
+            kill "$http_server"
+            openssl req -x509 -newkey rsa:3072 -nodes -days 1 \
+              -keyout key.pem -out cert.pem \
+              -subj /CN=localhost -addext subjectAltName=DNS:localhost
+            openssl s_server -accept 8443 -cert cert.pem -key key.pem -www -quiet &
+            tls_server=$!
+            wait-for-it localhost:8443
+            curl -fsS --cacert cert.pem https://localhost:8443/ | grep -F "Ciphers supported"
+            # no --cacert: the compiled-in bundle is the system one, and an untrusted cert is refused
+            rc=0
+            curl -sSv https://localhost:8443/ > verify.log 2>&1 || rc=$?
+            grep -F 'CAfile: /etc/ssl/certs/ca-certificates.crt' verify.log
+            if [ "$rc" -ne 60 ]; then
+              cat verify.log
+              echo "expected certificate verification failure (60), got $rc"
+              exit 1
+            fi
+            kill "$tls_server"
 
   - name: ${{package.name}}-oci-entrypoint
     description: "Entrypoint subpackage for official curl image"

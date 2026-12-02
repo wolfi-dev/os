@@ -1,7 +1,7 @@
 package:
   name: postgresql-18
   version: "18.7"
-  epoch: 1 # fetch the OCI entrypoint scripts with a pinned sha256
+  epoch: 2 # test TLS to the server through libpq
   description: A sophisticated object-relational DBMS
   copyright:
     - license: BSD-3-Clause
@@ -281,8 +281,62 @@ subpackages:
           mkdir -p ${{targets.subpkgdir}}/usr/lib
           mv ${{targets.destdir}}/usr/lib/libpq.so* ${{targets.subpkgdir}}/usr/lib/
     test:
+      environment:
+        contents:
+          packages:
+            # The server and psql for the TLS test; psql runs on this libpq.
+            - ${{package.name}}
+            - ${{package.name}}-client
+            - openssl-${{vars.openssl-version}}
       pipeline:
         - uses: test/tw/ldd-check
+        - name: libpq and its dependencies use one OpenSSL, ${{vars.openssl-version}}
+          runs: |
+            # A program that loads libpq next to its own OpenSSL, as Ruby and
+            # Python do, cannot open TLS to the server if the two are
+            # different majors. Everything libpq pulls in counts too.
+            want="libcrypto.so.$(echo "${{vars.openssl-version}}" | cut -d. -f1)"
+            # The dynamic loader lists what libpq loads, as ldd would.
+            set -- /lib/ld-linux-*.so.[0-9]
+            [ -x "$1" ] || { echo "no dynamic loader at /lib/ld-linux-*.so.N"; exit 1; }
+            got=$("$1" --list /usr/lib/libpq.so.5 | grep -oE 'libcrypto\.so\.[0-9]+' | sort -u)
+            echo "libpq.so.5 loads: $got"
+            [ "$got" = "$want" ]
+        - name: Connect to the server over verified TLS with psql
+          uses: test/service/postgres
+          with:
+            version: ${{vars.major-version}}
+            tls: "true"
+            run: |
+              tcp="host=localhost hostaddr=127.0.0.1 port=$PGPORT dbname=postgres"
+
+              # verify-full: the certificate chains to our CA and names the
+              # host we dialled. The server sees the session as encrypted.
+              psql -X -w -At -v ON_ERROR_STOP=1 \
+                -d "$tcp sslmode=verify-full sslrootcert=$PG_SERVICE_TLS_CA" \
+                -c 'SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()' |
+                tee "$PG_SERVICE_DIR/tls.out"
+              grep -Ex 't\|TLSv1\.[23]' "$PG_SERVICE_DIR/tls.out"
+
+              # A certificate from another CA is refused.
+              if psql -X -w -At -d "$tcp sslmode=verify-full sslrootcert=$PG_SERVICE_TLS_OTHER_CA" \
+                -c 'SELECT 1' >"$PG_SERVICE_DIR/other-ca.log" 2>&1; then
+                echo "libpq accepted a server certificate from the wrong CA:"
+                cat "$PG_SERVICE_DIR/other-ca.log"
+                exit 1
+              fi
+              cat "$PG_SERVICE_DIR/other-ca.log"
+              grep -F 'certificate verify failed' "$PG_SERVICE_DIR/other-ca.log"
+
+              # The server takes TCP only over TLS, so the session above
+              # could not have been plaintext.
+              if psql -X -w -At -d "$tcp sslmode=disable" -c 'SELECT 1' \
+                >"$PG_SERVICE_DIR/plaintext.log" 2>&1; then
+                echo "the server accepted a plaintext TCP connection:"
+                cat "$PG_SERVICE_DIR/plaintext.log"
+                exit 1
+              fi
+              grep -F 'no encryption' "$PG_SERVICE_DIR/plaintext.log"
     dependencies:
       provider-priority: 18
       provides:

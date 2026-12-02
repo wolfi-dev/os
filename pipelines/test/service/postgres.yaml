@@ -28,6 +28,18 @@ description: |
   failing command fails the step. Authentication is trust for local and
   127.0.0.1 connections.
 
+  With `tls: "true"` the server also has ssl = on, with a certificate for
+  localhost and 127.0.0.1 from a throwaway CA, and TCP connections must use
+  TLS (pg_hba.conf has hostssl lines instead of host ones; the Unix socket
+  is unchanged). The `openssl` command must be in the environment. It
+  exports:
+    PG_SERVICE_TLS_CA        the CA certificate that signed the server's
+    PG_SERVICE_TLS_OTHER_CA  a CA certificate that did not, for checking
+                             that a client refuses the server with it
+  PGSSLMODE is not exported: a client asks for TLS itself, e.g.
+  "host=localhost hostaddr=127.0.0.1 sslmode=verify-full
+  sslrootcert=$PG_SERVICE_TLS_CA".
+
   The server and the commands are one step: the server stops when `run`
   ends, so put every command that needs it in `run`. With several
   PostgreSQL streams installed, set `version` to pick
@@ -51,6 +63,14 @@ description: |
             run: |
               psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION hypopg'
               psql -tAc "SELECT extversion FROM pg_extension WHERE extname = 'hypopg'" | grep -Fx ${{package.version}}
+
+        # A client library connecting over verified TLS.
+        - uses: test/service/postgres
+          with:
+            tls: "true"
+            run: |
+              psql -At -d "host=localhost hostaddr=127.0.0.1 port=$PGPORT sslmode=verify-full sslrootcert=$PG_SERVICE_TLS_CA" \
+                -c 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()' | grep -Fx t
 
         # An output plugin needs wal_level=logical.
         - uses: test/service/postgres
@@ -98,6 +118,12 @@ inputs:
       postgresql.conf listen_addresses. The server always also listens on
       a private Unix socket (PGHOST). Set to "" for socket only.
     default: 127.0.0.1
+  tls:
+    description: |
+      "true" to turn on TLS with a throwaway CA, require it for TCP
+      connections and export PG_SERVICE_TLS_CA and PG_SERVICE_TLS_OTHER_CA.
+      Needs the openssl command in the environment.
+    default: "false"
   start-timeout:
     description: Seconds to wait for the server to start or stop.
     default: "120"
@@ -165,6 +191,48 @@ pipeline:
       unix_socket_directories = '$sock'
       fsync = off
       EOF
+      case "${{inputs.tls}}" in
+        true)
+          command -v openssl >/dev/null 2>&1 || fail_early "tls is true: add openssl to the environment"
+          tls="$base/tls"
+          mkdir -p "$tls"
+          # A CA that signs the server certificate, and a second one that does
+          # not. Neither key outlives this block.
+          for ca in ca other-ca; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+              -subj "/CN=test-service-postgres $ca" \
+              -addext "basicConstraints=critical,CA:TRUE" \
+              -addext "keyUsage=critical,keyCertSign" \
+              -keyout "$tls/$ca.key" -out "$tls/$ca.crt" > "$base/openssl.log" 2>&1 || {
+              cat "$base/openssl.log"; fail_early "could not create the $ca certificate"; }
+          done
+          openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+            -keyout "$tls/server.key" -out "$tls/server.csr" > "$base/openssl.log" 2>&1 || {
+            cat "$base/openssl.log"; fail_early "could not create the server key"; }
+          printf '%s\n' \
+            'basicConstraints = critical, CA:FALSE' \
+            'keyUsage = critical, digitalSignature, keyEncipherment' \
+            'extendedKeyUsage = serverAuth' \
+            'subjectAltName = DNS:localhost, IP:127.0.0.1' > "$tls/server.ext"
+          openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.crt" -CAkey "$tls/ca.key" \
+            -set_serial 1 -days 1 -extfile "$tls/server.ext" -out "$tls/server.crt" > "$base/openssl.log" 2>&1 || {
+            cat "$base/openssl.log"; fail_early "could not sign the server certificate"; }
+          rm -f "$tls/ca.key" "$tls/other-ca.key" "$tls/server.csr" "$tls/server.ext"
+          # The server refuses a key that others can read.
+          chown "$svcuser" "$tls/server.key" "$tls/server.crt"
+          chmod 0600 "$tls/server.key"
+          cat >> "$data/postgresql.conf" <<EOF
+      ssl = on
+      ssl_cert_file = '$tls/server.crt'
+      ssl_key_file = '$tls/server.key'
+      EOF
+          # TCP is TLS or nothing; the Unix socket stays as it is.
+          sed -i -E 's/^host([[:space:]])/hostssl\1/' "$data/pg_hba.conf"
+          grep -qE '^hostssl[[:space:]]' "$data/pg_hba.conf" || fail_early "no host lines in pg_hba.conf to turn into hostssl"
+          ;;
+        false) ;;
+        *) fail_early "tls is '${{inputs.tls}}': want true or false" ;;
+      esac
       cat >> "$data/postgresql.conf" <<'__PG_SERVICE_CONFIG__'
       ${{inputs.config}}
       __PG_SERVICE_CONFIG__
@@ -187,6 +255,9 @@ pipeline:
       export PGHOST="$sock" PGPORT="$port" PGUSER="${{inputs.superuser}}" PGDATABASE="${{inputs.database}}" PGDATA="$data"
       export DATABASE_URL="postgresql://$PGUSER@127.0.0.1:$PGPORT/$PGDATABASE"
       export PG_SERVICE_DIR="$base" PG_SERVICE_USER="$svcuser" PG_SERVICE_LOG="$srvlog"
+      if [ "${{inputs.tls}}" = true ]; then
+        export PG_SERVICE_TLS_CA="$tls/ca.crt" PG_SERVICE_TLS_OTHER_CA="$tls/other-ca.crt"
+      fi
       # pg_isready and createdb come with postgresql-<major>-client.
       if [ -x "$bindir/pg_isready" ]; then
         "$bindir/pg_isready" -q -t 30 -d postgres || fail_early "the server does not accept connections"

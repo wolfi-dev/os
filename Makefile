@@ -50,6 +50,8 @@ else ifeq ($(ARCH), amd64)
 	ARCH = x86_64
 endif
 
+include $(dir $(lastword $(MAKEFILE_LIST)))melange-dirs.mk
+
 MELANGE_TMPDIR := $(if $(MELANGE_TMPDIR),$(MELANGE_TMPDIR),$(if $(TMPDIR),$(TMPDIR),/tmp))
 CACHEDIR = $(MELANGE_TMPDIR)/melange-cache
 TARGETDIR = packages/$(ARCH)
@@ -73,14 +75,13 @@ MELANGE_OPTS += --apk-cache-dir=$(CACHEDIR)
 MELANGE_OPTS += --arch=$(ARCH)
 MELANGE_OPTS += --cache-dir=$(CACHEDIR)
 MELANGE_OPTS += --cleanup
-MELANGE_OPTS += --env-file=build-$(ARCH).env
-MELANGE_OPTS += --env-file=build-common.env
+MELANGE_OPTS += $(foreach d,$(MELANGE_ENV_DIRS),--env-file=$(d)/build-$(ARCH).env --env-file=$(d)/build-common.env)
 MELANGE_OPTS += --git-repo-url=https://github.com/wolfi-dev/os
 MELANGE_OPTS += --keyring-append=$(KEY).pub
 MELANGE_OPTS += --license=Apache-2.0
 MELANGE_OPTS += --namespace=wolfi
 MELANGE_OPTS += --package-append=busybox
-MELANGE_OPTS += --pipeline-dir=./pipelines/
+MELANGE_OPTS += $(addprefix --pipeline-dirs=,$(MELANGE_PIPELINE_DIRS))
 MELANGE_OPTS += --repository-append=$(REPO)
 MELANGE_OPTS += --repository-append=https://apk.cgr.dev/chainguard
 MELANGE_OPTS += --signing-key=$(KEY)
@@ -100,7 +101,7 @@ MELANGE_DEBUG_TEST_OPTS += --interactive
 MELANGE_TEST_OPTS += --repository-append=$(REPO)
 MELANGE_TEST_OPTS += --keyring-append=$(KEY).pub
 MELANGE_TEST_OPTS += --arch=$(ARCH)
-MELANGE_TEST_OPTS += --pipeline-dirs=./pipelines/
+MELANGE_TEST_OPTS += $(addprefix --pipeline-dirs=,$(MELANGE_PIPELINE_DIRS))
 MELANGE_TEST_OPTS += --repository-append=https://apk.cgr.dev/chainguard
 MELANGE_TEST_OPTS += --test-package-append=wolfi-base
 MELANGE_TEST_OPTS += --debug

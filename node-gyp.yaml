@@ -1,7 +1,7 @@
 package:
   name: node-gyp
   version: "13.1.0"
-  epoch: 2 # CVE-2026-116592, CVE-2026-120415, CVE-2026-116630, CVE-2026-120222, CVE-2026-120423, CVE-2026-120474
+  epoch: 3 # CVE-2026-140242
   description: "NodeJS native addon build tool"
   copyright:
     - license: Artistic-2.0
@@ -26,6 +26,21 @@ pipeline:
   - name: npm install
     runs: |
       npm install -g ${{package.name}}@${{package.version}} -prefix ${{targets.destdir}}/usr
+
+  # node-gyp declares tar ^7.5.7, so the install above takes the newest 7.x.
+  # tar 8 fixes the rest of the tar 7.x advisories but is a new API: node-gyp's
+  # header download pipes the response into tar.extract(), which tar 8 rejects
+  # with "extract needs input or file". Hold the floor at 7.5.24, the fix for
+  # CVE-2026-140242, so a stale cache or registry cannot ship an older copy.
+  - name: Check the installed tar is at the CVE-2026-140242 floor
+    runs: |
+      node -e '
+        const v = require(process.argv[1]).version
+        const [a, b, c] = v.split(".").map(Number)
+        const ok = a === 7 && (b > 5 || (b === 5 && c >= 24))
+        console.log("node-gyp bundles tar " + v)
+        if (!ok) { console.error("tar " + v + " is not >=7.5.24 <8"); process.exit(1) }
+      ' "${{targets.destdir}}/usr/lib/node_modules/node-gyp/node_modules/tar/package.json"
 
 update:
   enabled: true
@@ -98,6 +113,27 @@ test:
         node-gyp build --nodedir=/usr
 
         echo "Basic compilation test successful!"
+    - name: Stream extraction through the bundled tar
+      runs: |
+        # node-gyp's header download pipes the response through
+        # stream.pipeline() into tar.extract() with no file. Exercise that
+        # path offline so a tar with another API fails here, not for users.
+        mkdir -p /tmp/tar-src/node-v0/include/node /tmp/tar-out
+        echo '#define TEST 1' > /tmp/tar-src/node-v0/include/node/node.h
+        cd /tmp
+        node -e '
+          const tar = require("/usr/lib/node_modules/node-gyp/node_modules/tar")
+          const { pipeline } = require("node:stream/promises")
+          const fs = require("node:fs")
+          pipeline(
+            tar.create({ gzip: true, cwd: "/tmp/tar-src" }, ["node-v0"]),
+            tar.extract({ strip: 1, cwd: "/tmp/tar-out" })
+          ).then(() => {
+            const h = fs.readFileSync("/tmp/tar-out/include/node/node.h", "utf8")
+            if (!h.includes("TEST")) throw new Error("extracted header is wrong")
+            console.log("stream extraction ok")
+          }).catch(e => { console.error(e); process.exit(1) })
+        '
     - name: Test compiled addon
       runs: |
         #!/bin/bash

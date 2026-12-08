@@ -397,9 +397,18 @@ check-bootstrap:
 # Download to a temporary file named after the shell's PID, then rename it into
 # place, so parallel makes (rdep-test workers, say) fetching the same file do
 # not move each other's download away.
+# With STEREO_PROXY_AUTH=1 a proxy outside the build injects the credential,
+# but only into a request that carries none, so send none.
+ifeq ($(STEREO_PROXY_AUTH),1)
+authget = mkdir -p $$(dirname $(2)) && \
+	echo "auth-download[$(1)] to $(2) from $(3)" && \
+	curl --fail -LS --silent -o "$(2).tmp.$$$$" $(3) && \
+	mv "$(2).tmp.$$$$" "$(2)" || { rm -f "$(2).tmp.$$$$"; exit 1; }
+else
 authget = tok=$$(chainctl auth token --audience=$(1)) || \
 	{ echo "failed token from $(1) for target $@"; exit 1; }; \
 	mkdir -p $$(dirname $(2)) && \
 	echo "auth-download[$(1)] to $(2) from $(3)" && \
 	curl --fail -LS --silent -o "$(2).tmp.$$$$" --user "user:$$tok" $(3) && \
 	mv "$(2).tmp.$$$$" "$(2)" || { rm -f "$(2).tmp.$$$$"; exit 1; }
+endif

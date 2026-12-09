@@ -1,0 +1,566 @@
+name: Python upstream test suite (pytest), test requirements from Chainguard Libraries
+
+description: |
+  PROTOTYPE (opt-in). Same gate as upstream-tests/pytest, for a package
+  whose test-only requirements are not packaged: instead of an APK per
+  test requirement, the recipe pins them (name==version plus sha256
+  hashes) in `test-requirements`, and this pipeline installs exactly
+  those wheels from Chainguard Libraries into a scratch directory outside
+  the package before running the suite. Everything else (isolation,
+  network namespace, import pinning, origin check, destdir snapshot,
+  hard-gate rules, summary lines) is upstream-tests/pytest-core, called
+  with the same inputs as upstream-tests/pytest. Use it in place of
+  upstream-tests/pytest, never both for one subpackage.
+
+  Steps:
+    1. Install (the only step with network). The test requirements are
+       installed with uv into a fresh mktemp directory under the build
+       guest's /tmp (one per run), never into ${{targets.contextdir}}:
+         uv pip install --no-config --no-cache --target DIR
+           --default-index https://libraries.cgr.dev/python/simple/
+           --index-strategy first-index --require-hashes --no-deps
+           --no-build
+       So: only the Chainguard Libraries index (uv configuration files
+       and UV_*/PIP_* index variables are ignored; no fallback index), only
+       prebuilt wheels (no sdist builds, no code runs at install time),
+       only the pinned versions with a matching hash, and nothing that is
+       not listed (no dependency resolution at gate time). Credentials
+       come from the .netrc that auth/libraries writes (call it in the
+       recipe's main pipeline: `- uses: auth/libraries`); the step fails
+       without them. It never writes a token.
+       Before installing, every line of test-requirements must be a
+       comment, blank, or `name==version [; marker] --hash=sha256:<hex>
+       [--hash=...]` (no URLs, no -r/-c/-e/--index-url options).
+    2. Checks (fail closed). After the install the step fails if:
+         - a pinned distribution is also present in the build
+           environment's site-packages or in the destdir (the package
+           under test, or an APK in environment.contents.packages): the
+           lock holds only what the build environment lacks, so a test
+           cannot pick up a second copy;
+         - a pinned file is yanked on the index (PEP 691 JSON), or the
+           index serves no file with a pinned hash;
+         - no pin applies to the interpreter (all markers false);
+         - a pinned distribution ships a file at the same path as a file
+           in the destdir's site-packages, in the build environment's
+           site-packages (a differently named APK with the same module),
+           or as another pinned distribution;
+         - a requirement (Requires-Dist, markers evaluated for this
+           interpreter) of a pinned distribution is not met by the pinned
+           set, the build environment or the destdir, or asks for an extra
+           its provider does not declare (Provides-Extra). Add the missing
+           APK as `# upstream-tests:` or pin it;
+         - such a requirement is a direct reference (`name @ url`), which
+           hash pins from the index cannot express.
+       It prints one line per installed distribution:
+         UPSTREAM-TESTS-DEPS <subpackage>: <name>==<version> (Chainguard Libraries)
+    3. The directory is added to the interpreter's path with a .pth file
+       in the build environment's site-packages
+       (zzz-upstream-tests-pytest-libraries.pth). .pth entries come after
+       PYTHONPATH, the standard library and site-packages, so the destdir
+       (first on the path), the standard library and the APKs win for any
+       name. The checks above fail a pin whose top-level import name is
+       already one of theirs, or that another pin provides in another form
+       (foo/ vs foo.py), so no name is in two places. It is a .pth and not PYTHONPATH so that -I/-E
+       children see the test requirements too.
+    4. The Libraries credentials (/root/.netrc, /home/build/.netrc and
+       ${{package.srcdir}}/.libraries.token, whichever exist) are moved to
+       a directory under /tmp, outside the workspace, so the suite's
+       scratch copy of the workspace does not contain them and netrc-aware
+       code in the suite does not find them. The step fails if one is
+       still in place. This keeps them out of default lookups; it is not
+       access control (the suite runs as root and could open the stash by
+       path).
+    5. upstream-tests/pytest-core runs the suite offline, in its new
+       network namespace, exactly as upstream-tests/pytest does.
+    6. The .pth file and the directory are removed, then the credentials
+       are put back for the next subpackage's install.
+
+  The suite never has network: only step 1 does, and pytest-core's
+  netns isolation is unchanged. A test requirement that Libraries does not
+  have, or a pin whose hash does not match what Libraries serves, fails
+  step 1.
+
+  Producing test-requirements: resolve the test-only requirements
+  against Chainguard Libraries for every python${{range.key}} the recipe
+  builds, leave out the distributions the build environment provides
+  (pytest, its plugins and the package's runtime dependencies stay APKs),
+  and emit the hashes. A pin that differs per Python version carries a
+  `; python_version == "3.X"` marker.
+
+  Example:
+    pipeline:
+      - uses: git-checkout
+        ...
+      - uses: auth/libraries
+    subpackages:
+      - range: py-versions
+        pipeline:
+          - uses: py/pip-build-install
+            with:
+              python: python${{range.key}}
+          - uses: upstream-tests/pytest-libraries
+            with:
+              python: python${{range.key}}
+              test-requirements: |
+                pytest-lazy-fixtures==1.1.1 --hash=sha256:...
+          - uses: strip
+
+needs:
+  packages:
+    - busybox
+    - uv
+
+inputs:
+  test-requirements:
+    description: |
+      Pinned test-only requirements, one per line:
+      `name==version [; marker] --hash=sha256:<hex> [--hash=sha256:<hex> ...]`.
+      Comments (#) and blank lines are allowed. Only distributions the
+      build environment does not provide.
+    required: true
+  python:
+    description: See upstream-tests/pytest.
+    default: DEFAULT
+  dir:
+    description: See upstream-tests/pytest.
+    default: "."
+  paths:
+    description: See upstream-tests/pytest.
+    default: ""
+  args:
+    description: See upstream-tests/pytest.
+    default: ""
+  markers:
+    description: See upstream-tests/pytest.
+    default: ""
+  ignore:
+    description: See upstream-tests/pytest.
+    default: ""
+  ignore-files:
+    description: See upstream-tests/pytest.
+    default: ""
+  import-mode:
+    description: See upstream-tests/pytest.
+    default: auto
+  clear-addopts:
+    description: See upstream-tests/pytest.
+    default: "false"
+  jobs:
+    description: See upstream-tests/pytest.
+    default: "1"
+  timeout:
+    description: See upstream-tests/pytest.
+    default: "600"
+  overall-timeout:
+    description: See upstream-tests/pytest.
+    default: "3600"
+  runner:
+    description: See upstream-tests/pytest.
+    default: pytest
+  extensions:
+    description: See upstream-tests/pytest.
+    default: auto
+  min-run-percent:
+    description: See upstream-tests/pytest.
+    default: "5"
+
+pipeline:
+  - name: upstream-tests (pytest test requirements from Chainguard Libraries)
+    runs: |
+      me="upstream-tests/pytest-libraries"
+      name="${{context.name}}"
+      work=""
+      fail() {
+        echo "$me: $*" >&2; echo "UPSTREAM-TESTS $name: FAILED: $*"
+        [ -z "$work" ] || rm -rf "$work"
+        exit 1
+      }
+      # DEFAULT: python3, or the single /usr/bin/python3.X, the same way
+      # py/pip-build-install and upstream-tests/pytest resolve it. The
+      # cleanup step carries an identical copy of this function.
+      resolve_py() {
+        if [ "$1" != DEFAULT ]; then echo "$1"; return 0; fi
+        if p=$(command -v python3); then readlink -f "$p"; return 0; fi
+        n=0; r=""
+        for p in /usr/bin/python3.[0-9][0-9] /usr/bin/python3.[789]; do
+          [ -x "$p" ] && n=$((n+1)) && r=$p
+        done
+        [ "$n" -eq 1 ] || return 1
+        echo "$r"
+      }
+      py=$(resolve_py "${{inputs.python}}") || fail "no python3 and not exactly one /usr/bin/python3.X; set 'python'"
+      command -v "$py" >/dev/null 2>&1 || fail "interpreter '$py' not found"
+      py=$(command -v "$py")
+      sp=$("$py" -I -S -c 'import site; print(site.getsitepackages()[0])')
+      dsp="${{targets.contextdir}}$sp"
+      [ -d "$dsp" ] || fail "nothing installed in $dsp; run this after py/pip-build-install (with the same python)"
+      # A fresh directory per run, in the build guest's own /tmp (not the
+      # shared melange cache), so concurrent builds on one host cannot
+      # touch each other's files and a failed build leaves nothing behind.
+      # The .pth records it; the cleanup step removes it from there.
+      pth="$sp/zzz-upstream-tests-pytest-libraries.pth"
+      rm -f "$pth"
+      work=$(mktemp -d /tmp/upstream-tests-pytest-libraries.XXXXXX) || fail "mktemp failed"
+      tgt="$work/site"
+      mkdir "$tgt"
+      req="$work/requirements.txt"
+      cat > "$req" <<'UT_EOF'
+      ${{inputs.test-requirements}}
+      UT_EOF
+
+      # 1. Only exact pins with hashes; no options that change the source.
+      "$py" -I - "$req" <<'PY' || fail "test-requirements: see the lines above"
+      import re, sys
+      # A marker has no '-' outside quoted strings, so option text (such as
+      # --index-url) cannot ride inside one.
+      pin = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9.+!_-]+'
+                       r'''(\s*;\s*(?=[^\s#-])(?:[^-#"']|"[^"\n]*"|'[^'\n]*')+?)?'''
+                       r'(\s+--hash=sha256:[0-9a-f]{64})+\s*$')
+      bad = n = 0
+      for i, line in enumerate(open(sys.argv[1]), 1):
+          s = line.strip()
+          if not s or s.startswith("#"):
+              continue
+          n += 1
+          if not pin.match(s):
+              bad += 1
+              print(f"line {i}: not 'name==version [; marker] --hash=sha256:...': {s[:120]}", file=sys.stderr)
+      if n == 0:
+          print("no requirements given", file=sys.stderr); bad += 1
+      sys.exit(1 if bad else 0)
+      PY
+
+      # Credentials from auth/libraries (.netrc); never from a URL. Only the
+      # two files auth/libraries writes, which are also the ones step 4 moves.
+      # With an empty token (STEREO_PROXY_AUTH=1), auth/libraries writes an
+      # empty .netrc: a proxy outside the build injects the credential, but
+      # only into a request that carries none. Use that empty file so uv sends
+      # none; without such a proxy uv fails with 401 below.
+      netrc=""
+      for f in /root/.netrc /home/build/.netrc; do
+        if grep -qs '^machine libraries.cgr.dev' "$f"; then netrc=$f; break; fi
+      done
+      if [ -z "$netrc" ]; then
+        for f in /root/.netrc /home/build/.netrc; do
+          if [ -f "$f" ] && [ ! -s "$f" ]; then
+            netrc=$f
+            echo "$me: $f is empty (auth/libraries with an empty token): sending no credential, for a proxy to inject"
+            break
+          fi
+        done
+      fi
+      [ -n "$netrc" ] || fail "no Chainguard Libraries credentials (.netrc for libraries.cgr.dev); add '- uses: auth/libraries' to the main pipeline"
+
+      # Only the Libraries index: drop index settings from the environment.
+      for v in $(env | sed -n 's/^\(UV_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(PIP_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$v"
+      done
+      echo "$me: installing test requirements for $name from https://libraries.cgr.dev/python/simple/ into $tgt"
+      NETRC="$netrc" uv pip install --no-config --no-cache --link-mode copy \
+        --python "$py" --target "$tgt" \
+        --default-index https://libraries.cgr.dev/python/simple/ \
+        --index-strategy first-index \
+        --require-hashes --no-deps --no-build \
+        -r "$req" || fail "uv could not install test-requirements from Chainguard Libraries (on a 401: the token auth/libraries fetched at the start of the build is shared by every subpackage and may have expired in a long build)"
+
+      # uv installs a yanked file under an exact pin with only a warning.
+      # Yanked files fail closed: look up every pinned hash in the index's
+      # JSON (PEP 691) and fail if a matching file is yanked.
+      "$py" -I - "$req" "$netrc" https://libraries.cgr.dev/python/simple/ <<'PY' || fail "a pinned file is yanked on Chainguard Libraries, or its yank status could not be read (see above)"
+      import base64, json, netrc, re, sys, urllib.parse, urllib.request
+      req, nrc, idx = sys.argv[1:4]
+      hdr = {"Accept": "application/vnd.pypi.simple.v1+json"}
+      try:
+          a = netrc.netrc(nrc).authenticators(urllib.request.urlparse(idx).hostname)
+      except (OSError, netrc.NetrcParseError):
+          a = None
+      if a:
+          hdr["Authorization"] = "Basic " + base64.b64encode(f"{a[0]}:{a[2]}".encode()).decode()
+      # urllib copies Authorization onto a redirect to any host; uv drops
+      # credentials when a redirect leaves the index's origin. Do the same.
+      def origin(u):
+          p = urllib.parse.urlsplit(u)
+          return (p.scheme, p.hostname, p.port or {"http": 80, "https": 443}.get(p.scheme))
+      class SameOriginAuth(urllib.request.HTTPRedirectHandler):
+          def redirect_request(self, req, fp, code, msg, headers, newurl):
+              new = super().redirect_request(req, fp, code, msg, headers, newurl)
+              if new is not None and origin(newurl) != origin(req.full_url):
+                  new.headers.pop("Authorization", None)
+                  new.unredirected_hdrs.pop("Authorization", None)
+              return new
+      opener = urllib.request.build_opener(SameOriginAuth)
+      pins = {}
+      for line in open(req):
+          s = line.strip()
+          if not s or s.startswith("#"):
+              continue
+          name = re.split(r"[=;\s]", s, maxsplit=1)[0]
+          key = re.sub(r"[-_.]+", "-", name).lower()
+          pins.setdefault(key, set()).update(re.findall(r"--hash=sha256:([0-9a-f]{64})", s))
+      bad = 0
+      for key, hashes in sorted(pins.items()):
+          try:
+              with opener.open(urllib.request.Request(idx + key + "/", headers=hdr), timeout=60) as r:
+                  files = json.load(r).get("files", [])
+          except Exception as e:
+              hint = " (the auth/libraries token may have expired)" if getattr(e, "code", None) == 401 else ""
+              print(f"{key}: could not read the index entry ({e}){hint}", file=sys.stderr); bad += 1; continue
+          seen = False
+          for f in files:
+              if f.get("hashes", {}).get("sha256") in hashes:
+                  seen = True
+                  y = f.get("yanked")
+                  if y not in (None, False):
+                      print(f"{key}: {f.get('filename')} is yanked ({y if isinstance(y, str) else 'no reason given'}); move the pin", file=sys.stderr); bad += 1
+          if not seen:
+              print(f"{key}: no file on the index matches a pinned hash", file=sys.stderr); bad += 1
+      sys.exit(1 if bad else 0)
+      PY
+      # uv --target puts console scripts in DIR/bin; tests run them from PATH
+      # only through `python -m`, so they are left out of PATH on purpose.
+
+      # 2. Checks.
+      "$py" -I - "$tgt" "$dsp" "$name" <<'PY' || fail "test requirements do not fit the build environment (see above)"
+      import os, sys, site, glob, importlib.machinery
+      from importlib.metadata import distributions
+      tgt, dsp, name = sys.argv[1:4]
+      try:
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name as canon
+      except ImportError as e:
+          print(f"packaging is not importable ({e}); pytest requires it, add py3-supported-pytest", file=sys.stderr)
+          sys.exit(1)
+      sysp = [p for p in site.getsitepackages() if os.path.isdir(p)]
+      def dists(paths):
+          out = {}
+          for d in distributions(path=paths):
+              n = d.metadata["Name"]
+              if n:
+                  out.setdefault(canon(n), d)
+          return out
+      T, S, D = dists([tgt]), dists(sysp), dists([dsp])
+      bad = 0
+      if not T:
+          print("no pinned requirement applies to this interpreter (check the markers); the gate would run without its test requirements", file=sys.stderr)
+          sys.exit(1)
+      for n, d in sorted(T.items()):
+          print(f"UPSTREAM-TESTS-DEPS {name}: {d.metadata['Name']}=={d.version} (Chainguard Libraries)")
+      for n in sorted(set(T) & (set(S) | set(D))):
+          where = "the destdir (package under test)" if n in D else "the build environment"
+          print(f"{n} is pinned in test-requirements but already in {where}; drop the pin", file=sys.stderr)
+          bad += 1
+      dfiles = set()
+      for d in D.values():
+          for f in d.files or ():
+              dfiles.add(str(f))
+      skip = (".pyc", "RECORD", "INSTALLER", "REQUESTED")
+      # Top-level import names in a site directory that a later path entry
+      # cannot override: a regular package (dir with __init__) or a module
+      # file. A namespace directory does not shadow a later module.
+      sfx = sorted(importlib.machinery.all_suffixes(), key=len, reverse=True)
+      def modname(top):
+          for x in sfx:
+              if top.endswith(x) and len(top) > len(x):
+                  return top[:-len(x)]
+          return None
+      def shadowing(p):
+          out = {}
+          try:
+              ents = os.listdir(p)
+          except OSError:
+              return out
+          for e in ents:
+              f = os.path.join(p, e)
+              if os.path.isdir(f):
+                  if e.isidentifier() and any(os.path.lexists(os.path.join(f, "__init__" + x)) for x in sfx):
+                      out.setdefault(e, e + "/")
+              else:
+                  m = modname(e)
+                  if m and m.isidentifier():
+                      out.setdefault(m, e)
+          return out
+      shadow = {p: shadowing(p) for p in [dsp] + sysp}
+      owner = {}
+      for n, d in sorted(T.items()):
+          for f in d.files or ():
+              s = str(f)
+              if s.endswith(skip):
+                  continue
+              if s in dfiles:
+                  print(f"{n} ships {s}, which the destdir also ships", file=sys.stderr)
+                  bad += 1
+              elif not s.startswith("..") and os.path.lexists(os.path.join(dsp, s)):
+                  # Copied into the destdir outside any RECORD.
+                  print(f"{n} ships {s}, which the destdir also has outside any RECORD; the destdir copy comes first on sys.path", file=sys.stderr)
+                  bad += 1
+              # A differently named APK distribution in site-packages may ship
+              # the same module; the .pth comes after site-packages, so the
+              # suite would import that copy and not the pin.
+              if not s.startswith("..") and ".dist-info/" not in s:
+                  for p in sysp:
+                      if os.path.lexists(os.path.join(p, s)):
+                          print(f"{n} ships {s}, which the build environment already has in {p}; the suite would import that copy", file=sys.stderr)
+                          bad += 1
+              if s in owner and owner[s] != n:
+                  print(f"{n} and {owner[s]} both ship {s}; only one copy would be installed", file=sys.stderr)
+                  bad += 1
+              owner.setdefault(s, n)
+      # The same import name in another form (foo/ vs foo.py or foo.*.so):
+      # the destdir and site-packages come first on sys.path, so the suite
+      # would import their foo, not the pin's.
+      # The standard library also comes before the .pth, and two pins in
+      # the one directory cannot both provide a name in different forms: a
+      # package directory and a module file, or two module files.
+      stdlib = getattr(sys, "stdlib_module_names", frozenset()) | set(sys.builtin_module_names)
+      forms = {}
+      for n, d in sorted(T.items()):
+          tops = set()
+          for f in d.files or ():
+              parts = str(f).split("/")
+              if parts[0] in ("..", "__pycache__") or parts[0].endswith((".dist-info", ".data")):
+                  continue
+              top = parts[0] if len(parts) > 1 else modname(parts[0])
+              if top and top.isidentifier():
+                  tops.add(top)
+                  form = top + "/" if len(parts) > 1 else parts[0]
+                  forms.setdefault(top, {}).setdefault(form, set()).add(n)
+          for top in sorted(tops):
+              if top in stdlib:
+                  print(f"{n} provides the import name '{top}', which is a standard library module; the suite would import the standard library's", file=sys.stderr)
+                  bad += 1
+              for p, names in shadow.items():
+                  if top in names:
+                      where = "the destdir" if p == dsp else p
+                      print(f"{n} provides the import name '{top}', which {where} already provides as {names[top]}; the suite would import that copy", file=sys.stderr)
+                      bad += 1
+      for top, fm in sorted(forms.items()):
+          who = set().union(*fm.values())
+          if len(fm) > 1 and len(who) > 1:
+              desc = ", ".join(f"{f} ({', '.join(sorted(ns))})" for f, ns in sorted(fm.items()))
+              print(f"pins provide the import name '{top}' in different forms: {desc}; only one would be imported", file=sys.stderr)
+              bad += 1
+      allp = {**S, **D, **T}
+      # Requirements of every pinned distribution, and of the extras they
+      # ask for (hypothesis[lark] needs lark), transitively.
+      todo = [(n, d, "") for n, d in sorted(T.items())]
+      seen = set()
+      while todo:
+          n, d, extra = todo.pop(0)
+          if (n, extra) in seen:
+              continue
+          seen.add((n, extra))
+          for r in d.requires or ():
+              req = Requirement(r)
+              if extra:
+                  # Only what the extra adds: true with the extra, false
+                  # without it. The base requirements are checked with "".
+                  if not req.marker or not req.marker.evaluate({"extra": extra}) \
+                          or req.marker.evaluate({"extra": ""}):
+                      continue
+              elif req.marker and not req.marker.evaluate({"extra": ""}):
+                  continue
+              who = f"{n}[{extra}]" if extra else n
+              if req.url:
+                  print(f"{who} {d.version} requires {r}: a direct reference, which hash pins from the index cannot satisfy", file=sys.stderr)
+                  bad += 1
+                  continue
+              have = allp.get(canon(req.name))
+              if have is None:
+                  print(f"{who} {d.version} requires {r}: not installed (pin it, or add the APK as '# upstream-tests:')", file=sys.stderr)
+                  bad += 1
+                  continue
+              if req.specifier and not req.specifier.contains(have.version, prereleases=True):
+                  print(f"{who} {d.version} requires {r}: found {have.version}", file=sys.stderr)
+                  bad += 1
+              declared = {canon(x) for x in (have.metadata.get_all("Provides-Extra") or ())}
+              for e in sorted(req.extras):
+                  if canon(e) not in declared:
+                      print(f"{who} {d.version} requires {r}: {have.metadata['Name']} {have.version} does not declare the extra '{e}'", file=sys.stderr)
+                      bad += 1
+                      continue
+                  todo.append((canon(req.name), have, canon(e)))
+      sys.exit(1 if bad else 0)
+      PY
+
+      # 3. On the path after site-packages, for this interpreter only. The
+      # first line adds the directory (the cleanup step reads it); the second
+      # processes .pth files the pins ship (a legacy -nspkg.pth, say), as
+      # pytest-core does for the destdir. The directory is already on
+      # sys.path, so addsitedir does not add it twice.
+      printf "%s\nimport site; site.addsitedir('%s')\n" "$tgt" "$tgt" > "$pth"
+
+      # 4. Keep the Libraries credentials out of the suite's default paths.
+      # Every copy auth/libraries (or a local stereo build) leaves is moved
+      # to a directory under /tmp, outside the workspace, so the scratch copy
+      # of the workspace does not contain it and netrc-aware code in the
+      # suite (requests, urllib, pip, uv) does not find it. This is not
+      # access control: the suite runs as root, so code that opens the stash
+      # path by name can still read it. The last step puts the files back for
+      # the next subpackage. A failing suite fails the build, which then
+      # needs no credentials.
+      stash=/tmp/upstream-tests-pytest-libraries-credentials
+      rm -rf "$stash"
+      mkdir -m 0700 "$stash"
+      for f in /root/.netrc /home/build/.netrc "${{package.srcdir}}/.libraries.token"; do
+        [ -e "$f" ] || continue
+        key=$(printf '%s' "$f" | tr '/' '_')
+        mv "$f" "$stash/$key"
+        printf '%s\n' "$f" >> "$stash/moved"
+      done
+      for f in /root/.netrc /home/build/.netrc "${{package.srcdir}}/.libraries.token"; do
+        [ ! -e "$f" ] || fail "could not move $f out of the suite's reach"
+      done
+
+  - uses: upstream-tests/pytest-core
+    with:
+      stage: build
+      caller: upstream-tests/pytest-libraries
+      destdir: ${{targets.contextdir}}
+      python: ${{inputs.python}}
+      dir: ${{inputs.dir}}
+      paths: ${{inputs.paths}}
+      args: ${{inputs.args}}
+      markers: ${{inputs.markers}}
+      ignore: ${{inputs.ignore}}
+      ignore-files: ${{inputs.ignore-files}}
+      import-mode: ${{inputs.import-mode}}
+      clear-addopts: ${{inputs.clear-addopts}}
+      jobs: ${{inputs.jobs}}
+      timeout: ${{inputs.timeout}}
+      overall-timeout: ${{inputs.overall-timeout}}
+      runner: ${{inputs.runner}}
+      extensions: ${{inputs.extensions}}
+      min-run-percent: ${{inputs.min-run-percent}}
+
+  - name: upstream-tests (remove test requirements, restore credentials)
+    runs: |
+      # The test requirements go first, and python starts without site
+      # (-S), so no code from a pinned wheel runs once the credentials are
+      # back.
+      resolve_py() {
+        if [ "$1" != DEFAULT ]; then echo "$1"; return 0; fi
+        if p=$(command -v python3); then readlink -f "$p"; return 0; fi
+        n=0; r=""
+        for p in /usr/bin/python3.[0-9][0-9] /usr/bin/python3.[789]; do
+          [ -x "$p" ] && n=$((n+1)) && r=$p
+        done
+        [ "$n" -eq 1 ] || return 1
+        echo "$r"
+      }
+      py=$(resolve_py "${{inputs.python}}")
+      sp=$("$py" -I -S -c 'import site; print(site.getsitepackages()[0])')
+      pth="$sp/zzz-upstream-tests-pytest-libraries.pth"
+      tgt=""
+      if [ -f "$pth" ]; then tgt=$(head -n1 "$pth"); fi
+      rm -f "$pth"
+      case "$tgt" in
+        /tmp/upstream-tests-pytest-libraries.*/site) rm -rf "${tgt%/site}" ;;
+      esac
+      stash=/tmp/upstream-tests-pytest-libraries-credentials
+      if [ -f "$stash/moved" ]; then
+        while read -r f; do
+          key=$(printf '%s' "$f" | tr '/' '_')
+          mv "$stash/$key" "$f"
+        done < "$stash/moved"
+      fi
+      rm -rf "$stash"

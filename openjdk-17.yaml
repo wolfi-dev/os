@@ -1,7 +1,7 @@
 package:
   name: openjdk-17
   version: "17.0.21.1"
-  epoch: 2 # rebuild for eco-2.28 (current deps in chainguard-2.28)
+  epoch: 3 # split out openjdk-17-jre-headless
   description:
   copyright:
     - license: GPL-2.0 WITH Classpath-exception-2.0
@@ -34,6 +34,8 @@ package:
 vars:
   # SHA256 of entrypoint.sh from adoptium/containers
   cacert-entrypoint-hash: a74597bcb50fd7b64d7f0183e03ad9233335405e359bac9237d557b70401fb9e
+  # JDK that compiles the headless probe
+  probe-jdk-version: "21"
 
 environment:
   contents:
@@ -159,10 +161,66 @@ subpackages:
       runtime:
         - openjdk-17
 
+  - name: "${{package.name}}-jre-headless"
+    description: "OpenJDK 17 Java Runtime Environment (headless)"
+    dependencies:
+      runtime:
+        - java-cacerts
+        # libawt_headless dlopens fontconfig; fonts are left to the image
+        - libfontconfig1
+      provider-priority: 10
+    pipeline:
+      - runs: |
+          _java_home="usr/lib/jvm/java-17-openjdk"
+
+          mkdir -p "${{targets.subpkgdir}}"/$_java_home
+          cp -r build/*-server-release/images/jre/* "${{targets.subpkgdir}}"/$_java_home
+
+          # X11 and sound libraries ship in ${{package.name}}-jre
+          for lib in libawt_xawt.so libjawt.so libjsound.so libsplashscreen.so; do
+            rm "${{targets.subpkgdir}}"/$_java_home/lib/$lib
+          done
+
+          # symlink to shared java cacerts store
+          rm -f "${{targets.subpkgdir}}"/$_java_home/lib/security/cacerts
+          ln -sf /etc/ssl/certs/java/cacerts \
+            "${{targets.subpkgdir}}"/$_java_home/lib/security/cacerts
+
+          # symlink for `java-common` to work (which expects jre in $_java_home/jre)
+          ln -sf . "${{targets.subpkgdir}}/$_java_home/jre"
+
+          # check that jdk.random is included in image
+          jimage list "${{targets.subpkgdir}}"/$_java_home/lib/modules | grep "Module: jdk.random"
+      - uses: strip
+    test:
+      environment:
+        contents:
+          packages:
+            # compiles the probe; installs to its own JAVA_HOME
+            - openjdk-${{vars.probe-jdk-version}}
+            - ttf-dejavu
+      pipeline:
+        - uses: test/tw/ldd-check
+        - name: X11 and sound libraries are not shipped
+          runs: |
+            for lib in libawt_xawt.so libjawt.so libjsound.so libsplashscreen.so; do
+              if [ -e /usr/lib/jvm/java-17-openjdk/lib/$lib ]; then
+                echo "$lib must ship in ${{package.name}}-jre" >&2
+                exit 1
+              fi
+            done
+        - name: Headless AWT, ImageIO and fonts work
+          working-directory: headless
+          runs: |
+            /usr/lib/jvm/java-${{vars.probe-jdk-version}}-openjdk/bin/javac --release 17 -d . HeadlessProbe.java
+            unset DISPLAY
+            /usr/lib/jvm/java-17-openjdk/bin/java -cp . HeadlessProbe
+
   - name: "${{package.name}}-jre"
     description: "OpenJDK 17 Java Runtime Environment"
     dependencies:
       runtime:
+        - ${{package.name}}-jre-headless=${{package.full-version}}
         - alsa-lib
         - freetype
         - giflib
@@ -181,19 +239,10 @@ subpackages:
       - runs: |
           _java_home="usr/lib/jvm/java-17-openjdk"
 
-          mkdir -p "${{targets.subpkgdir}}"/$_java_home
-          cp -r build/*-server-release/images/jre/* "${{targets.subpkgdir}}"/$_java_home
-
-          # symlink to shared java cacerts store
-          rm -f "${{targets.subpkgdir}}"/$_java_home/lib/security/cacerts
-          ln -sf /etc/ssl/certs/java/cacerts \
-            "${{targets.subpkgdir}}"/$_java_home/lib/security/cacerts
-
-          # symlink for `java-common` to work (which expects jre in $_java_home/jre)
-          ln -sf . "${{targets.subpkgdir}}/$_java_home/jre"
-
-          # check that jdk.random is included in image
-          jimage list "${{targets.subpkgdir}}"/$_java_home/lib/modules | grep "Module: jdk.random"
+          mkdir -p "${{targets.subpkgdir}}"/$_java_home/lib
+          for lib in libawt_xawt.so libjawt.so libjsound.so libsplashscreen.so; do
+            cp build/*-server-release/images/jre/lib/$lib "${{targets.subpkgdir}}"/$_java_home/lib/
+          done
       - uses: strip
     test:
       pipeline:
@@ -273,6 +322,42 @@ subpackages:
             virtual-pkg-name: default-jvm-lts
             real-pkg-name: ${{subpkg.name}}
 
+  - name: "openjdk-17-default-jvm-headless"
+    description: "Use the openjdk-17 headless JVM as the default JVM"
+    dependencies:
+      # No default-jvm or default-jvm-lts provide, so depending on those never selects this package.
+      runtime:
+        - java-common-jre
+        - openjdk-17-jre-headless
+    pipeline:
+      - runs: |
+          mkdir -p "${{targets.subpkgdir}}"/usr/lib/jvm
+          ln -sf java-17-openjdk "${{targets.subpkgdir}}"/usr/lib/jvm/default-jvm
+    test:
+      pipeline:
+        - name: default-jvm is the headless JRE
+          runs: |
+            test "$(readlink /usr/lib/jvm/default-jvm)" = java-17-openjdk
+            test ! -e /usr/lib/jvm/default-jvm/lib/libawt_xawt.so
+        - name: The default JVM starts and still ships java.desktop
+          runs: |
+            /usr/lib/jvm/default-jvm/bin/java --list-modules | grep -F 'java.desktop@17'
+        - name: fontconfig, which libawt_headless dlopens, is installed
+          runs: test -e /usr/lib/libfontconfig.so.1
+        - name: No X11, sound, giflib or font files are installed
+          runs: |
+            for f in /usr/lib/libX*.so* /usr/lib/libxcb*.so* /usr/lib/libasound.so* /usr/lib/libgif.so*; do
+              if [ -e "$f" ]; then
+                echo "$f must not be in the headless closure" >&2
+                exit 1
+              fi
+            done
+            fonts=$(find /usr/share -type f \( -name '*.ttf' -o -name '*.otf' -o -name '*.pcf*' -o -name '*.pfb' \))
+            if [ -n "$fonts" ]; then
+              echo "font files must not be in the headless closure: $fonts" >&2
+              exit 1
+            fi
+
   - name: "${{package.name}}-default-jdk"
     description: "Use the openjdk-17 JVM as the default JVM with the JDK installed"
     dependencies:
@@ -284,6 +369,7 @@ subpackages:
         - default-jdk=1.17
         - default-jdk-lts=1.17
         - ${{package.name}}-jre=${{package.full-version}}
+        - ${{package.name}}-jre-headless=${{package.full-version}}
     pipeline:
       - runs: |
           mkdir -p "${{targets.subpkgdir}}"/usr/lib/jvm
@@ -304,6 +390,10 @@ subpackages:
         - uses: test/virtualpackage
           with:
             virtual-pkg-name: default-jdk-lts
+            real-pkg-name: ${{subpkg.name}}
+        - uses: test/virtualpackage
+          with:
+            virtual-pkg-name: ${{package.name}}-jre-headless
             real-pkg-name: ${{subpkg.name}}
 
   - name: "${{package.name}}-oci-entrypoint-compat"

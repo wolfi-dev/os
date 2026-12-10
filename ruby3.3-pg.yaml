@@ -1,8 +1,8 @@
 # Generated from https://github.com/ged/ruby-pg
 package:
   name: ruby3.3-pg
-  version: "1.7.0"
-  epoch: 1 # rebuild to publish ruby3.3-pg-source
+  version: "1.7.1"
+  epoch: 0 # test TLS to PostgreSQL from Ruby
   description: Pg is the Ruby interface to the PostgreSQL RDBMS. It works with PostgreSQL 9.3 and later.
   copyright:
     - license: BSD-2-Clause
@@ -26,7 +26,7 @@ environment:
 pipeline:
   - uses: git-checkout
     with:
-      expected-commit: fcf40c539921e93cd8f95b735b09c606df0dc040
+      expected-commit: 0497b2f581ee36aea47a9c72bb0a2f736c3746e9
       repository: https://github.com/ged/ruby-pg
       tag: v${{package.version}}
 
@@ -52,9 +52,63 @@ update:
     use-tag: true
 
 test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - postgresql
+        - postgresql-client
   pipeline:
     - uses: test/tw/gem-check
     - uses: test/tw/ldd-check
+    - name: Query PostgreSQL over verified TLS from Ruby
+      uses: test/service/postgres
+      with:
+        tls: "true"
+        run: |
+          cat >"$PG_SERVICE_DIR/tls.rb" <<'EOF'
+          # Load Ruby's OpenSSL first, as an application that uses net/http
+          # or openssl would, then libpq's.
+          require "openssl"
+          require "pg"
+
+          puts "ruby openssl: #{OpenSSL::OPENSSL_LIBRARY_VERSION}"
+          conn = PG.connect(
+            host: "localhost",
+            hostaddr: "127.0.0.1",
+            port: ENV.fetch("PGPORT"),
+            user: ENV.fetch("PGUSER"),
+            dbname: "postgres",
+            sslmode: "verify-full",
+            sslrootcert: ENV.fetch("PG_SERVICE_TLS_CA"),
+            connect_timeout: 10
+          )
+          begin
+            row = conn.exec(
+              "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+            ).first
+          ensure
+            conn.close
+          end
+          puts "tls: #{row['ssl']} #{row['version']}"
+          abort "the server says the session is not TLS" unless row["ssl"] == "t"
+
+          # Two OpenSSL majors in one process is what broke TLS before.
+          majors = File.read("/proc/self/maps").scan(/libcrypto\.so\.(\d+)/).flatten.uniq.sort
+          puts "libcrypto majors mapped: #{majors.inspect}"
+          abort "more than one libcrypto major is loaded" unless majors.size == 1
+          EOF
+          ruby "$PG_SERVICE_DIR/tls.rb"
+
+          # And verify-full refuses a certificate from another CA.
+          if PG_SERVICE_TLS_CA="$PG_SERVICE_TLS_OTHER_CA" \
+            ruby "$PG_SERVICE_DIR/tls.rb" >"$PG_SERVICE_DIR/other-ca.log" 2>&1; then
+            echo "pg accepted a server certificate from the wrong CA:"
+            cat "$PG_SERVICE_DIR/other-ca.log"
+            exit 1
+          fi
+          cat "$PG_SERVICE_DIR/other-ca.log"
+          grep -F 'certificate verify failed' "$PG_SERVICE_DIR/other-ca.log"
 
 var-transforms:
   - from: ${{package.name}}

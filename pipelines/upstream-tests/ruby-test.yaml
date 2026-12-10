@@ -51,10 +51,7 @@ description: |
       Minitest.autorun, with a recording reporter added in
       Minitest.init_plugins (minitest 5 and 6, also under MT_NO_PLUGINS=1).
     - test-unit: the same files under test-unit's autorunner, with each
-      test's outcome recorded from the shared TestResult. Test cases that
-      a test runs itself (test-unit's own suite does) are not recorded.
-  `preload` files are required first, in the runner process (rspec:
-  --require), as a Rakefile's ruby_opts "-rhelper" would.
+      test's outcome recorded from the shared TestResult.
   rspec (ruby${MM}-rspec) is not pulled in by this pipeline: the caller
   adds it, the gem's runtime dependencies and its test requirements to
   environment.contents.packages, each marked `# upstream-tests:`.
@@ -84,8 +81,6 @@ description: |
   Environment: HOME and TMPDIR point into the scratch directory; LANG is
   C.UTF-8 unless LANG or LC_ALL is set; SPEC_OPTS and
   RUBYGEMS_GEMDEPS are unset; the destdir's usr/bin is first on PATH.
-  The recorder reads what it needs once at start, so a suite that
-  clears ENV (aws-sdk's spec helpers keep only PATH) is still recorded.
 
   Network: none at test time. The test process tree runs in a new, empty
   network namespace with only loopback up, set up from ruby (Fiddle
@@ -207,14 +202,6 @@ inputs:
       for rspec or `--seed 1` for minitest. Not --format/--require
       (rspec); use ignore for named exceptions.
     default: ""
-  preload:
-    description: |
-      Space-separated files, relative to dir, that the runner requires
-      before the test files, each with its directory on the load path:
-      what a Rakefile's `t.libs << "test/lib"; t.ruby_opts << "-rhelper"`
-      does (Ruby's default gems: `preload: test/lib/helper.rb`). Each must
-      be a file inside dir.
-    default: ""
   ignore:
     description: |
       Tests whose failures are allowed, one per line (see the
@@ -243,9 +230,6 @@ pipeline:
       UPSTREAM_TESTS_RUBY_EOF
       cat > "$h/ignore" <<'UPSTREAM_TESTS_RUBY_EOF'
       ${{inputs.ignore}}
-      UPSTREAM_TESTS_RUBY_EOF
-      cat > "$h/preload" <<'UPSTREAM_TESTS_RUBY_EOF'
-      ${{inputs.preload}}
       UPSTREAM_TESTS_RUBY_EOF
       trap 'rm -rf "$h"' EXIT
       cat > "$h/hook.rb" <<'UPSTREAM_TESTS_RUBY_EOF'
@@ -281,18 +265,11 @@ pipeline:
       # process records (its pid is in UPSTREAM_TESTS_RUBY_RUNNER_PID): a test that
       # forks and exits in the child unwinds through the recorder there, and must
       # not add a record. Requires nothing.
-      # Both variables are read once, when the runner loads this file (before any
-      # test file): a suite may clear or replace ENV (aws-sdk's spec helpers keep
-      # only PATH), and must not stop the recording that way.
       module UpstreamTestsRuby
         module Record
-          RESULTS = ENV["UPSTREAM_TESTS_RUBY_RESULTS"]
-          RUNNER_PID = ENV["UPSTREAM_TESTS_RUBY_RUNNER_PID"]
-
           def self.file
             @file ||= begin
-              raise KeyError, "UPSTREAM_TESTS_RUBY_RESULTS is not set" if RESULTS.nil? || RESULTS.empty?
-              f = File.open(File.join(RESULTS, "results-#{Process.pid}.tsv"), "a")
+              f = File.open(File.join(ENV.fetch("UPSTREAM_TESTS_RUBY_RESULTS"), "results-#{Process.pid}.tsv"), "a")
               f.sync = true
               f
             end
@@ -303,7 +280,7 @@ pipeline:
           end
 
           def self.runner?
-            RUNNER_PID == Process.pid.to_s
+            ENV["UPSTREAM_TESTS_RUBY_RUNNER_PID"] == Process.pid.to_s
           end
 
           def self.test(status, name, location, groups)
@@ -372,11 +349,8 @@ pipeline:
       UPSTREAM_TESTS_RUBY_EOF
       cat > "$h/minitest-loader.rb" <<'UPSTREAM_TESTS_RUBY_EOF'
       # Runs minitest test files: ARGV is passed to minitest, the files to load
-      # are listed (one per line) in $UPSTREAM_TESTS_RUBY_FILES, the files to
-      # require before them (`preload`, absolute paths) in
-      # $UPSTREAM_TESTS_RUBY_PRELOAD.
+      # are listed (one per line) in $UPSTREAM_TESTS_RUBY_FILES.
       files = File.read(ENV.fetch("UPSTREAM_TESTS_RUBY_FILES")).split("\n")
-      preload = File.read(ENV.fetch("UPSTREAM_TESTS_RUBY_PRELOAD")).split("\n")
       require "minitest"
       require "minitest/upstream_tests_ruby_plugin"
       # Add the recorder whenever minitest initialises its plugins, so it does
@@ -392,53 +366,22 @@ pipeline:
       end
       Minitest.singleton_class.prepend(UpstreamTestsRuby::MinitestInitHook)
       Minitest.autorun
-      preload.each { |f| require f }
       files.each { |f| require File.expand_path(f) }
       UPSTREAM_TESTS_RUBY_EOF
       cat > "$h/test-unit-loader.rb" <<'UPSTREAM_TESTS_RUBY_EOF'
       # Runs test-unit test files: ARGV is passed to test-unit's autorunner, the
-      # files to load are listed (one per line) in $UPSTREAM_TESTS_RUBY_FILES, the
-      # files to require before them (`preload`, absolute paths) in
-      # $UPSTREAM_TESTS_RUBY_PRELOAD.
+      # files to load are listed (one per line) in $UPSTREAM_TESTS_RUBY_FILES.
       files = File.read(ENV.fetch("UPSTREAM_TESTS_RUBY_FILES")).split("\n")
-      preload = File.read(ENV.fetch("UPSTREAM_TESTS_RUBY_PRELOAD")).split("\n")
       require "test/unit"
       require File.join(__dir__, "record.rb")
 
       module UpstreamTestsRuby
-        # How many TestCase#run calls are active in this fiber. A test may run
-        # test cases of its own (test-unit's suite runs anonymous TestCase
-        # classes through a TestRunnerMediator): those are not tests of the
-        # suite, and neither their outcomes nor their mediator's end of run are
-        # recorded. Only runs at depth 0 (the suite's) are.
-        def self.test_unit_depth
-          Thread.current[:upstream_tests_ruby_depth].to_i
-        end
-
-        def self.test_unit_nest(by)
-          Thread.current[:upstream_tests_ruby_depth] = test_unit_depth + by
-        end
-
         # Classifies each test by what it added to the shared TestResult.
-        # test-unit 3.7+ passes a WorkerContext (the result and the run context)
-        # only to a run whose first parameter is named worker_context, and
-        # otherwise just the result, which leaves the test without its run
-        # context (runner_class); older versions always pass the TestResult.
         module TestUnitRecorder
-          def run(worker_context, &block)
-            result = worker_context.respond_to?(:error_count) ? worker_context : worker_context.result
-            nested = UpstreamTestsRuby.test_unit_depth > 0
-            UpstreamTestsRuby.test_unit_nest(1)
+          def run(result, &block)
             before = [result.error_count, result.failure_count, result.pending_count, result.omission_count]
             super
           ensure
-            UpstreamTestsRuby.test_unit_nest(-1)
-            upstream_tests_ruby_record(result, before) unless nested
-          end
-
-          private
-
-          def upstream_tests_ruby_record(result, before)
             after = [result.error_count, result.failure_count, result.pending_count, result.omission_count]
             d = after.zip(before).map { |a, b| a - b }
             status = if d[0] > 0 then "error"
@@ -458,13 +401,11 @@ pipeline:
       module UpstreamTestsRuby
         # Records that the run reached its end, with test-unit's own count of
         # tests run. Not from the FINISHED event: test-unit sends that from an
-        # ensure, also when a test calls exit (SystemExit passes through). Not
-        # for a mediator that a test runs (see test_unit_depth).
+        # ensure, also when a test calls exit (SystemExit passes through).
         module TestUnitDone
           def run(*args, **kwargs, &block)
-            nested = UpstreamTestsRuby.test_unit_depth > 0
             result = super
-            Record.done(result.run_count, result.passed?) if !nested && result.is_a?(Test::Unit::TestResult)
+            Record.done(result.run_count, result.passed?) if result.is_a?(Test::Unit::TestResult)
             result
           end
         end
@@ -472,7 +413,6 @@ pipeline:
       require "test/unit/ui/testrunnermediator"
       Test::Unit::TestCase.prepend(UpstreamTestsRuby::TestUnitRecorder)
       Test::Unit::UI::TestRunnerMediator.prepend(UpstreamTestsRuby::TestUnitDone)
-      preload.each { |f| require f }
       files.each { |f| require File.expand_path(f) }
       UPSTREAM_TESTS_RUBY_EOF
       cat > "$h/lib/minitest/upstream_tests_ruby_plugin.rb" <<'UPSTREAM_TESTS_RUBY_EOF'
@@ -580,7 +520,6 @@ pipeline:
             @runner = opts.fetch("runner").strip
             @paths = Shellwords.split(File.read(opts.fetch("paths-file")))
             @args = Shellwords.split(File.read(opts.fetch("args-file")))
-            @preload = Shellwords.split(File.read(opts.fetch("preload-file")))
             @ignore = File.read(opts.fetch("ignore-file")).split("\n").map(&:strip)
                           .reject { |l| l.empty? || l.start_with?("#") }
             @overall_timeout = Integer(opts.fetch("overall-timeout"), 10)
@@ -619,7 +558,6 @@ pipeline:
             detect_runner
             check_framework
             setup_scratch
-            check_preload
             before = snapshot(@destdir)
             start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             rc, output = execute
@@ -758,22 +696,6 @@ pipeline:
             die("#{@runner} needs the #{need} gem, which is not installed; add ruby#{@mm}-#{need == "rspec-core" ? "rspec" : need} to environment.contents.packages")
           end
 
-          # `preload`: files in the gem source to require before the test files,
-          # as a Rakefile's `t.libs << "test/lib"; t.ruby_opts << "-rhelper"`
-          # does. Each must be a file inside dir (in the scratch copy); its
-          # directory is put on the load path.
-          def check_preload
-            root = File.realpath(@run_dir)
-            @preload_files = @preload.map do |p|
-              die("preload entry '#{p}' must be relative to dir") if p.start_with?("/")
-              full = File.expand_path(p, @run_dir)
-              die("preload entry '#{p}' is not a file in '#{@dir}'") unless File.file?(full)
-              real = File.realpath(full)
-              die("preload entry '#{p}' is outside '#{@dir}'") unless real.start_with?(root + "/")
-              full
-            end
-          end
-
           def setup_scratch
             @scratch = File.join(@workspace, ".upstream-tests-ruby.#{Process.pid}")
             FileUtils.rm_rf(@scratch)
@@ -853,12 +775,10 @@ pipeline:
           end
 
           def command
-            preload_dirs = @preload_files.map { |f| ["-I", File.dirname(f)] }.uniq.flatten
             case @runner
             when "rspec"
               [@ruby, Gem.bin_path("rspec-core", "rspec"),
                "--require", File.join(@helpers, "rspec.rb"),
-               *preload_dirs, *@preload_files.flat_map { |f| ["--require", f] },
                "--format", "progress", "--format", "UpstreamTestsRuby::RSpecRecorder",
                "--no-color", *@args, *rspec_paths]
             else
@@ -867,13 +787,9 @@ pipeline:
               list = File.join(@scratch, "files.txt")
               File.write(list, files.join("\n") + "\n")
               @env["UPSTREAM_TESTS_RUBY_FILES"] = list
-              preload = File.join(@scratch, "preload.txt")
-              File.write(preload, @preload_files.map { |f| f + "\n" }.join)
-              @env["UPSTREAM_TESTS_RUBY_PRELOAD"] = preload
               @nfiles = files.size
               libs = ["-I", "lib"]
               libs += ["-I", @testdir] if @testdir
-              libs += preload_dirs
               if @runner == "minitest"
                 [@ruby, *libs, "-I", File.join(@helpers, "lib"), File.join(@helpers, "minitest-loader.rb"), *@args]
               else
@@ -1334,7 +1250,6 @@ pipeline:
         --runner "${{inputs.runner}}" \
         --paths-file "$h/paths" \
         --args-file "$h/args" \
-        --preload-file "$h/preload" \
         --ignore-file "$h/ignore" \
         --overall-timeout "${{inputs.overall-timeout}}" \
         --min-run-percent "${{inputs.min-run-percent}}"

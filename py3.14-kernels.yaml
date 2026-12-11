@@ -1,0 +1,146 @@
+package:
+  name: py3.14-kernels
+  version: "0.19.1"
+  epoch: 0
+  description: Download compute kernels
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - py${{vars.python-version}}-huggingface-hub
+      - py${{vars.python-version}}-packaging
+      - py${{vars.python-version}}-pyyaml
+      - py${{vars.python-version}}-tomlkit
+
+vars:
+  glibc-version: "2.44"
+  pypi-package: kernels
+  import: kernels
+  python-version: "3.14"
+  rust-version: "1.100"
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - cargo-auditable
+      - glibc-${{vars.glibc-version}}-dev
+      - py${{vars.python-version}}-maturin
+      - py${{vars.python-version}}-pip
+      - rust-${{vars.rust-version}}
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/huggingface/kernels
+      tag: v${{package.version}}
+      expected-commit: a7d7093ce2185dcc8da4c7dd11f7ed646f1f565f
+
+  - uses: bump
+    with:
+      # quinn-proto@0.11.15 - GHSA-4w2j-m93h-cj5j
+      # rustls@0.23.46 - GHSA-2mjx-qc3c-rqvc GHSA-c8m5-c952-6cm4 GHSA-h2v8-394m-p7vv GHSA-w44r-93j7-qv28
+      deps: |-
+        quinn-proto@0.11.15
+        rustls@0.23.46
+      language: rust
+
+  # The Python package is the kernels/ member of upstream's Cargo workspace;
+  # its pyproject.toml builds the kernels._rust extension.
+  - working-directory: kernels
+    uses: py/pip-build-install
+    with:
+      python: python${{vars.python-version}}
+
+  - uses: strip
+
+subpackages:
+  - name: ${{package.name}}-bin
+    description: Executable binaries for ${{vars.pypi-package}} installed for python${{vars.python-version}}
+    dependencies:
+      runtime:
+        - ${{package.name}}=${{package.full-version}}
+    pipeline:
+      - uses: split/bin
+    test:
+      pipeline:
+        - uses: test/tw/help-check
+          with:
+            bins: kernels
+        - name: List the kernel cache offline
+          runs: |
+            mkdir -p hf-home/hub
+            HF_HOME="$PWD/hf-home" HF_HUB_OFFLINE=1 kernels cache ls | grep -F "No cached kernel versions found"
+
+update:
+  enabled: true
+  github:
+    identifier: huggingface/kernels
+    strip-prefix: v
+  ignore-regex-patterns:
+    - .*\.dev.*
+
+test:
+  pipeline:
+    - uses: test/tw/pip-check
+      with:
+        python: python${{vars.python-version}}
+    - uses: test/tw/ldd-check
+    - uses: python/import
+      with:
+        python: python${{vars.python-version}}
+        imports: |
+          import ${{vars.import}}
+          from ${{vars.import}}._rust import KernelName, Metadata
+    - name: Load a local kernel with the Hub disabled
+      runs: |
+        # An sdk build variant has no framework, so kernels resolves and imports
+        # it without torch, which os/ does not package for these Python versions.
+        HF_HUB_OFFLINE=1 python${{vars.python-version}} - "${{package.version}}" <<'EOF'
+        import json
+        import os
+        import pathlib
+        import sys
+        import tempfile
+
+        import kernels
+        from kernels._rust import KernelName, Metadata
+
+        assert kernels.__version__ == sys.argv[1], (kernels.__version__, sys.argv[1])
+
+        # Rust extension: kernel name validation and metadata parsing.
+        assert KernelName("relu-cpu").python_name == "relu_cpu"
+        try:
+            KernelName("Not_Valid")
+        except ValueError as err:
+            print(f"KernelName rejected an invalid name: {err}")
+        else:
+            raise AssertionError("KernelName accepted an invalid name")
+
+        repo = pathlib.Path(tempfile.mkdtemp(dir=os.getcwd()))
+        variant = repo / "build" / "sdk"
+        variant.mkdir(parents=True)
+        (variant / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "id": "relu_1_sdk",
+                    "name": "relu",
+                    "version": 1,
+                    "license": "Apache-2.0",
+                    "python-depends": [],
+                    "backend": {"type": "cpu"},
+                }
+            )
+        )
+        (variant / "__init__.py").write_text("def relu(xs):\n    return [max(x, 0.0) for x in xs]\n")
+
+        meta = Metadata.read_from_file(variant / "metadata.json")
+        assert str(meta.name) == "relu" and meta.version == 1, (meta.name, meta.version)
+
+        # Loader: resolve the sdk variant of the local kernel and import it.
+        kernel = kernels.get_local_kernel(repo)
+        out = kernel.relu([-1.0, 0.0, 2.5])
+        assert out == [0.0, 0.0, 2.5], out
+        print(f"kernels {kernels.__version__}: loaded {kernel.__name__}, relu -> {out}")
+        EOF

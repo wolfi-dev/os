@@ -1,7 +1,7 @@
 package:
   name: openssl-4.0
   version: "4.0.4"
-  epoch: 2 # ship CBOM
+  epoch: 3 # test: pin default provider key agreement, refuse DH
   description: "the OpenSSL cryptography suite"
   copyright:
     - license: Apache-2.0
@@ -313,6 +313,93 @@ test:
           size="$(clienthello_size /dev/null)"
           echo "first ClientHello with built-in defaults: $size bytes"
           [ "$size" -le "$max_clienthello" ]
+    - name: Finite-field Diffie-Hellman stays out of the default provider
+      runs: |
+        # The Chainguard Cryptographic Hardening patch unregisters finite-field
+        # Diffie-Hellman (DH and DHX) from the default provider; applications on
+        # top see that, e.g. Node's generateKeyPairSync('dh') fails. Pin the
+        # default provider's key exchange algorithms and key managers, so a change
+        # that brings DH back, or drops something we rely on, fails here first.
+        # If a change to these lists is intended, update them here.
+        default_algorithms() {
+          openssl list "$1" | grep ' @ default$' \
+            | sed -e 's/^ *//' -e 's/^IDs: //' -e 's/ @ default$//' | LC_ALL=C sort
+        }
+        default_algorithms -key-exchange-algorithms > kex.got
+        LC_ALL=C sort > kex.want <<'EOF'
+        ECDH
+        HKDF
+        TLS1-PRF
+        { 1.3.101.110, X25519 }
+        { 1.3.101.111, X448 }
+        { 1.3.6.1.4.1.11591.4.11, id-scrypt, SCRYPT }
+        EOF
+        diff -u kex.want kex.got
+        default_algorithms -key-managers > keymgmt.got
+        LC_ALL=C sort > keymgmt.want <<'EOF'
+        { 1.2.840.113549.1.1.10, RSA-PSS, RSASSA-PSS, rsassaPss }
+        { 1.2.840.113549.1.1.1, 2.5.8.1.1, RSA, rsaEncryption }
+        { 1.2.840.10045.2.1, EC, id-ecPublicKey }
+        { 1.3.101.110, X25519 }
+        { 1.3.101.111, X448 }
+        { 1.3.101.112, ED25519 }
+        { 1.3.101.113, ED448 }
+        { 2.16.840.1.101.3.4.3.17, id-ml-dsa-44, ML-DSA-44, MLDSA44 }
+        { 2.16.840.1.101.3.4.3.18, id-ml-dsa-65, ML-DSA-65, MLDSA65 }
+        { 2.16.840.1.101.3.4.3.19, id-ml-dsa-87, ML-DSA-87, MLDSA87 }
+        TLS1-PRF
+        HKDF
+        { 1.3.6.1.4.1.11591.4.11, id-scrypt, SCRYPT }
+        HMAC
+        SIPHASH
+        POLY1305
+        CMAC
+        { 2.16.840.1.101.3.4.4.1, id-alg-ml-kem-512, ML-KEM-512, MLKEM512 }
+        { 2.16.840.1.101.3.4.4.2, id-alg-ml-kem-768, ML-KEM-768, MLKEM768 }
+        { 2.16.840.1.101.3.4.4.3, id-alg-ml-kem-1024, ML-KEM-1024, MLKEM1024 }
+        X25519MLKEM768
+        SecP256r1MLKEM768
+        SecP384r1MLKEM1024
+        { 2.16.840.1.101.3.4.3.20, id-slh-dsa-sha2-128s, SLH-DSA-SHA2-128s }
+        { 2.16.840.1.101.3.4.3.21, id-slh-dsa-sha2-128f, SLH-DSA-SHA2-128f }
+        { 2.16.840.1.101.3.4.3.22, id-slh-dsa-sha2-192s, SLH-DSA-SHA2-192s }
+        { 2.16.840.1.101.3.4.3.23, id-slh-dsa-sha2-192f, SLH-DSA-SHA2-192f }
+        { 2.16.840.1.101.3.4.3.24, id-slh-dsa-sha2-256s, SLH-DSA-SHA2-256s }
+        { 2.16.840.1.101.3.4.3.25, id-slh-dsa-sha2-256f, SLH-DSA-SHA2-256f }
+        { 2.16.840.1.101.3.4.3.26, id-slh-dsa-shake-128s, SLH-DSA-SHAKE-128s }
+        { 2.16.840.1.101.3.4.3.27, id-slh-dsa-shake-128f, SLH-DSA-SHAKE-128f }
+        { 2.16.840.1.101.3.4.3.28, id-slh-dsa-shake-192s, SLH-DSA-SHAKE-192s }
+        { 2.16.840.1.101.3.4.3.29, id-slh-dsa-shake-192f, SLH-DSA-SHAKE-192f }
+        { 2.16.840.1.101.3.4.3.30, id-slh-dsa-shake-256s, SLH-DSA-SHAKE-256s }
+        { 2.16.840.1.101.3.4.3.31, id-slh-dsa-shake-256f, SLH-DSA-SHAKE-256f }
+        EOF
+        diff -u keymgmt.want keymgmt.got
+
+        # DH key and parameter generation are refused because the algorithm is
+        # missing, not for some other reason. `! cmd` would not trip `set -e`, so
+        # test each one explicitly.
+        for args in "-algorithm DH -pkeyopt group:ffdhe2048" \
+                    "-algorithm DHX -pkeyopt dh_paramgen_prime_len:2048" \
+                    "-genparam -algorithm DH -pkeyopt group:modp_2048"; do
+          if openssl genpkey $args -out dh.pem 2>dh.err; then
+            echo "FAIL: openssl genpkey $args succeeded" >&2
+            exit 1
+          fi
+          cat dh.err
+          grep -q 'unsupported' dh.err
+        done
+
+        # ECDH and X25519 stay available: both sides derive the same secret.
+        for args in "-algorithm EC -pkeyopt ec_paramgen_curve:P-256" "-algorithm X25519"; do
+          openssl genpkey $args -out a.pem
+          openssl genpkey $args -out b.pem
+          openssl pkey -in a.pem -pubout -out a.pub
+          openssl pkey -in b.pem -pubout -out b.pub
+          openssl pkeyutl -derive -inkey a.pem -peerkey b.pub -out ab.secret
+          openssl pkeyutl -derive -inkey b.pem -peerkey a.pub -out ba.secret
+          [ -s ab.secret ]
+          cmp ab.secret ba.secret
+        done
     - name: Verify curl still works
       runs: |
         curl -I https://github.com/openssl/openssl

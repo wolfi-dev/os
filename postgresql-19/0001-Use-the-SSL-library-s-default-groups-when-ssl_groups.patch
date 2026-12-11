@@ -1,0 +1,174 @@
+From 06da1bcbced73b006ec8b74a073de7b7a173dcf1 Mon Sep 17 00:00:00 2001
+From: Dimitri John Ledkov <dimitri.ledkov@surgut.co.uk>
+Date: Fri, 11 Dec 2026 21:04:24 +0000
+Subject: [PATCH] Use the SSL library's default groups when ssl_groups is empty
+
+Previously ssl_groups defaulted to a hardcoded "X25519:prime256v1",
+which was always passed to SSL_CTX_set1_groups_list(). That default
+dates back to ssl_ecdh_curve, which was needed because OpenSSL before
+1.0.2 had no automatic ECDH curve selection. X25519 has never been
+approved for FIPS, thus a more compatible string could be
+"?X25519:prime256v1" such that X25519 is skipped when not available.
+
+All supported OpenSSL versions now ship sensible defaults, and
+overriding them has become a liability. As recent guidance indicates
+potential weakening of both X25519 and prime256v1
+(https://words.filippo.io/nsa-advisory/).
+
+Make an empty ssl_groups mean "do not touch the context's groups",
+matching the existing behavior of ssl_tls13_ciphers, and make that the
+default. This:
+
+* ensures system-wide OpenSSL configuration (openssl.cnf, distribution
+  crypto policies) is honored instead of being silently overridden;
+
+* activates post-quantum hybrid key exchange by default, e.g.
+  X25519MLKEM768 with OpenSSL 3.5 and later, protecting sessions
+  against harvest-now-decrypt-later attacks;
+
+* picks the correct groups for FIPS and non-FIPS operation out of the
+  box, since the library only offers groups its loaded providers
+  implement, rather than requiring administrators to remove X25519 by
+  hand in FIPS mode; or distributions to patch the string "?X25519".
+
+Administrators who want a fixed set of groups can still list them
+explicitly.
+
+For backports to older versions of Postgres, the new behavior of
+empty ssl_groups and update of the ssl_groups to at least
+"?X25519:prime256v1" would be desired, if not matching this new
+implementation outright.
+
+This change is similar in spirit to the recent changes to the TLS
+configuration in Golang, and OpenSSH.
+
+Author: Dimitri John Ledkov <dimitri.ledkov@chainguard.dev>
+Reported-By: Janani Ramprasad <janani.ramprasad@chainguard.dev>
+
+(cherry picked from commit 63159fb3e37f373dd746f38362195de6c9f5e6d2)
+---
+ doc/src/sgml/config.sgml                      | 13 +++++++++----
+ src/backend/libpq/be-secure-openssl.c         |  7 ++++++-
+ src/backend/utils/misc/guc_parameters.dat     |  2 +-
+ src/backend/utils/misc/postgresql.conf.sample |  2 +-
+ src/include/libpq/libpq.h                     |  2 +-
+ src/test/ssl/t/001_ssltests.pl                |  5 +++++
+ 6 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/doc/src/sgml/config.sgml b/doc/src/sgml/config.sgml
+index 9fdf3a0427b..5b4b0d26d6b 100644
+--- a/doc/src/sgml/config.sgml
++++ b/doc/src/sgml/config.sgml
+@@ -1593,15 +1593,19 @@ include_dir 'conf.d'
+         list.  It does not need to match the key type used by the server
+         certificate.  This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command line.
+-        The default is <literal>X25519:prime256v1</literal>.
++        If left blank (the default), the default set of groups in
++        <productname>OpenSSL</productname> will be used, as adjusted by any
++        system-wide <productname>OpenSSL</productname> configuration.  This
++        typically enables hybrid post-quantum key exchange groups such as
++        <literal>X25519MLKEM768</literal> on <productname>OpenSSL</productname>
++        3.5 and later, and respects the group restrictions of FIPS mode.
+        </para>
+ 
+        <note>
+         <para>
+          <literal>X25519</literal> is not allowed when
+          <productname>OpenSSL</productname> is configured for FIPS mode and
+-         must be removed from the server configuration when FIPS mode is
+-         enabled.
++         must not be listed in this setting when FIPS mode is enabled.
+         </para>
+        </note>
+ 
+@@ -1620,7 +1624,8 @@ include_dir 'conf.d'
+        <para>
+         In <productname>PostgreSQL</productname> versions before 18.0 this
+         setting was named <literal>ssl_ecdh_curve</literal> and only accepted
+-        a single value.
++        a single value.  In <productname>PostgreSQL</productname> 18 the
++        default was <literal>X25519:prime256v1</literal>.
+        </para>
+       </listitem>
+      </varlistentry>
+diff --git a/src/backend/libpq/be-secure-openssl.c b/src/backend/libpq/be-secure-openssl.c
+index 694cd8bfd48..6e049e786c3 100644
+--- a/src/backend/libpq/be-secure-openssl.c
++++ b/src/backend/libpq/be-secure-openssl.c
+@@ -2170,11 +2170,16 @@ initialize_dh(SSL_CTX *context, bool isServerStart)
+ /*
+  * Set ECDH parameters for generating ephemeral Elliptic Curve DH
+  * keys.  This is much simpler than the DH parameters, as we just
+- * need to provide the name of the curve to OpenSSL.
++ * need to provide the name of the curve to OpenSSL.  If ssl_groups is empty,
++ * leave the context alone so that the library defaults apply, including any
++ * system-wide OpenSSL configuration (such as a FIPS or crypto policy).
+  */
+ static bool
+ initialize_ecdh(SSL_CTX *context, bool isServerStart)
+ {
++	if (SSLECDHCurve[0] == '\0')
++		return true;
++
+ 	if (SSL_CTX_set1_groups_list(context, SSLECDHCurve) != 1)
+ 	{
+ 		/*
+diff --git a/src/backend/utils/misc/guc_parameters.dat b/src/backend/utils/misc/guc_parameters.dat
+index f08536af5c3..dc93966a242 100644
+--- a/src/backend/utils/misc/guc_parameters.dat
++++ b/src/backend/utils/misc/guc_parameters.dat
+@@ -2808,7 +2808,7 @@
+ 
+ { name => 'ssl_groups', type => 'string', context => 'PGC_SIGHUP', group => 'CONN_AUTH_SSL',
+   short_desc => 'Sets the group(s) to use for Diffie-Hellman key exchange.',
+-  long_desc => 'Multiple groups can be specified using a colon-separated list.',
++  long_desc => 'Multiple groups can be specified using a colon-separated list. An empty string means use the default groups of the SSL library.',
+   flags => 'GUC_SUPERUSER_ONLY',
+   variable => 'SSLECDHCurve',
+   boot_val => 'DEFAULT_SSL_GROUPS',
+diff --git a/src/backend/utils/misc/postgresql.conf.sample b/src/backend/utils/misc/postgresql.conf.sample
+index 5218395f98a..63abae4c6aa 100644
+--- a/src/backend/utils/misc/postgresql.conf.sample
++++ b/src/backend/utils/misc/postgresql.conf.sample
+@@ -118,7 +118,7 @@
+ #ssl_ciphers = 'HIGH:MEDIUM:+3DES:!aNULL'       # allowed TLSv1.2 ciphers
+ #ssl_tls13_ciphers = '' # allowed TLSv1.3 cipher suites, blank for default
+ #ssl_prefer_server_ciphers = on
+-#ssl_groups = 'X25519:prime256v1'
++#ssl_groups = ''			# allowed key exchange groups, blank for default
+ #ssl_min_protocol_version = 'TLSv1.2'
+ #ssl_max_protocol_version = ''
+ #ssl_dh_params_file = ''
+diff --git a/src/include/libpq/libpq.h b/src/include/libpq/libpq.h
+index d15073a0a93..2a7f784066f 100644
+--- a/src/include/libpq/libpq.h
++++ b/src/include/libpq/libpq.h
+@@ -135,7 +135,7 @@ extern PGDLLIMPORT bool ssl_loaded_verify_locations;
+ #endif
+ 
+ #ifdef USE_SSL
+-#define DEFAULT_SSL_GROUPS "X25519:prime256v1"
++#define DEFAULT_SSL_GROUPS ""
+ #else
+ #define DEFAULT_SSL_GROUPS "none"
+ #endif
+diff --git a/src/test/ssl/t/001_ssltests.pl b/src/test/ssl/t/001_ssltests.pl
+index cb7c2a06193..7f9124ff66e 100644
+--- a/src/test/ssl/t/001_ssltests.pl
++++ b/src/test/ssl/t/001_ssltests.pl
+@@ -201,6 +201,11 @@ $result = $node->restart(fail_ok => 1);
+ is($result, 0, 'restart fails with incorrect groups');
+ ok($node->log_contains(qr/no SSL error reported/) == 0,
+ 	'error message translated');
++
++# An empty ssl_groups leaves the SSL library's default groups in place.
++$node->append_conf('sslconfig.conf', qq{ssl_groups=''});
++$result = $node->restart(fail_ok => 1);
++is($result, 1, 'restart succeeds with empty ssl_groups');
+ $node->append_conf('ssl_config.conf', qq{ssl_groups='prime256v1'});
+ $result = $node->restart(fail_ok => 1);
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,103 @@
+Subject: [PATCH] sasl_cyrus: call sasl_client_init() from the first GSSAPI client
+
+rd_kafka_sasl_cyrus_global_init() runs for every client, whatever its
+security.protocol and mechanism, and it calls sasl_client_init(). That
+loads every plugin in the Cyrus SASL plugin directory, and the Kerberos
+and crypto libraries those plugins link, into every process that creates
+a librdkafka client, even though only the GSSAPI mechanism uses Cyrus
+SASL. PLAIN, SCRAM and OAUTHBEARER have their own providers.
+
+Move the call into the Cyrus provider's per-instance init, which only
+runs for a client that selected GSSAPI, and guard it so it runs once per
+process. A failure now fails rd_kafka_new() with an error instead of
+only printing to stderr.
+
+---
+diff --git a/src/rdkafka_sasl_cyrus.c b/src/rdkafka_sasl_cyrus.c
+index 89ff15c..4ab4498 100644
+--- a/src/rdkafka_sasl_cyrus.c
++++ b/src/rdkafka_sasl_cyrus.c
+@@ -53,6 +53,44 @@
+  */
+ static mtx_t rd_kafka_sasl_cyrus_kinit_lock;
+ 
++/**
++ * Protects the one-time sasl_client_init() call.
++ *
++ * sasl_client_init() loads every plugin in the Cyrus SASL plugin directory,
++ * along with the Kerberos and crypto libraries those plugins link. Only the
++ * GSSAPI mechanism uses Cyrus SASL, so it is called from the first GSSAPI
++ * client instance rather than from the global init that every client runs.
++ */
++static mtx_t rd_kafka_sasl_cyrus_client_init_lock;
++static int rd_kafka_sasl_cyrus_client_initialized;
++
++/**
++ * @brief Call sasl_client_init() once per process.
++ *
++ * @returns 0 on success, or -1 with \p errstr set on failure.
++ */
++static int rd_kafka_sasl_cyrus_client_init_once(char *errstr,
++                                                size_t errstr_size) {
++        int r = SASL_OK;
++
++        mtx_lock(&rd_kafka_sasl_cyrus_client_init_lock);
++        if (!rd_kafka_sasl_cyrus_client_initialized) {
++                r = sasl_client_init(NULL);
++                if (r == SASL_OK)
++                        rd_kafka_sasl_cyrus_client_initialized = 1;
++        }
++        mtx_unlock(&rd_kafka_sasl_cyrus_client_init_lock);
++
++        if (r != SASL_OK) {
++                rd_snprintf(errstr, errstr_size,
++                            "sasl_client_init() failed: %s",
++                            sasl_errstring(r, NULL, NULL));
++                return -1;
++        }
++
++        return 0;
++}
++
+ /**
+  * @struct Per-client-instance handle
+  */
+@@ -618,6 +656,9 @@ static int
+ rd_kafka_sasl_cyrus_init(rd_kafka_t *rk, char *errstr, size_t errstr_size) {
+         rd_kafka_sasl_cyrus_handle_t *handle;
+ 
++        if (rd_kafka_sasl_cyrus_client_init_once(errstr, errstr_size) == -1)
++                return -1;
++
+         if (!rk->rk_conf.sasl.relogin_min_time || !rk->rk_conf.sasl.kinit_cmd ||
+             strcmp(rk->rk_conf.sasl.mechanisms, "GSSAPI"))
+                 return 0; /* kinit not configured, no need to start timer */
+@@ -689,6 +730,7 @@ void rd_kafka_sasl_cyrus_global_term(void) {
+          * too*/
+         /* sasl_done(); */
+         mtx_destroy(&rd_kafka_sasl_cyrus_kinit_lock);
++        mtx_destroy(&rd_kafka_sasl_cyrus_client_init_lock);
+ }
+ 
+ 
+@@ -696,17 +738,11 @@ void rd_kafka_sasl_cyrus_global_term(void) {
+  * Global SASL init, called once per runtime.
+  */
+ int rd_kafka_sasl_cyrus_global_init(void) {
+-        int r;
+-
+         mtx_init(&rd_kafka_sasl_cyrus_kinit_lock, mtx_plain);
++        mtx_init(&rd_kafka_sasl_cyrus_client_init_lock, mtx_plain);
+ 
+-        r = sasl_client_init(NULL);
+-        if (r != SASL_OK) {
+-                fprintf(stderr, "librdkafka: sasl_client_init() failed: %s\n",
+-                        sasl_errstring(r, NULL, NULL));
+-                return -1;
+-        }
+-
++        /* sasl_client_init() is deferred to the first GSSAPI client,
++         * see rd_kafka_sasl_cyrus_client_init_once(). */
+         return 0;
+ }
+ 

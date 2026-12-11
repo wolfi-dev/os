@@ -1,7 +1,7 @@
 package:
   name: librdkafka
   version: "2.16.0"
-  epoch: 1 # rebuild to publish librdkafka-source
+  epoch: 2
   description: "The Apache Kafka C/C++ library"
   copyright:
     - license: BSD-2-Clause
@@ -23,6 +23,7 @@ environment:
       - ca-certificates-bundle
       - cmake
       - curl-dev
+      - cyrus-sasl-mit-dev
       - glibc-2.44-dev
       - linux-headers
       - lz4-dev
@@ -39,9 +40,21 @@ pipeline:
       repository: https://github.com/confluentinc/librdkafka
       tag: v${{package.version}}
 
+  # Upstream calls sasl_client_init() for every client, which loads all
+  # cyrus-sasl plugins and the Kerberos and crypto libraries they link,
+  # including Heimdal's in images that resolve libsasl2 to
+  # cyrus-sasl-heimdal-libs. Only GSSAPI uses Cyrus SASL, so the patch makes
+  # the first GSSAPI client do it instead. PLAIN, SCRAM and OAUTHBEARER
+  # clients load no SASL plugins, as before Cyrus SASL was linked.
+  - uses: patch
+    with:
+      patches: sasl-cyrus-lazy-client-init.patch
+
   # WITH_SASL only defaults ON when cyrus libsasl2 is found, and SCRAM and
   # OAUTHBEARER hang off it, so without this they are silently compiled out
-  # (builtin.features still advertises them).
+  # (builtin.features still advertises them). GSSAPI (Kerberos) needs cyrus
+  # libsasl2 itself: CMake turns on WITH_SASL_CYRUS only when pkg-config finds
+  # it, which is why cyrus-sasl-mit-dev is in the build environment.
   - runs: |
       CFLAGS="$CFLAGS -flto=auto" \
       CXXFLAGS="$CXXFLAGS -flto=auto" \
@@ -192,3 +205,110 @@ test:
 
         gcc $(pkg-config --cflags rdkafka) test_sasl.c -o test_sasl $(pkg-config --libs rdkafka)
         ./test_sasl
+    - name: Test SASL GSSAPI has a provider
+      runs: |
+        # Without cyrus libsasl2 at build time rd_kafka_new() fails with
+        # "No provider for SASL mechanism GSSAPI". A relogin time of 0 turns
+        # off the kinit refresh, so the test needs no Kerberos realm or keytab.
+        tee test_gssapi.c <<'EOF'
+        #include <stdio.h>
+        #include <librdkafka/rdkafka.h>
+
+        int main() {
+            char errstr[512];
+            rd_kafka_conf_t *conf = rd_kafka_conf_new();
+            if (rd_kafka_conf_set(conf, "security.protocol", "SASL_PLAINTEXT",
+                                  errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK ||
+                rd_kafka_conf_set(conf, "sasl.mechanisms", "GSSAPI",
+                                  errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK ||
+                rd_kafka_conf_set(conf, "sasl.kerberos.service.name", "kafka",
+                                  errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK ||
+                rd_kafka_conf_set(conf, "sasl.kerberos.min.time.before.relogin",
+                                  "0", errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+                fprintf(stderr, "FAIL: conf: %s\n", errstr);
+                return 1;
+            }
+            rd_kafka_t *rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf,
+                                          errstr, sizeof(errstr));
+            if (!rk) {
+                fprintf(stderr, "FAIL: GSSAPI: %s\n", errstr);
+                return 1;
+            }
+            printf("OK: GSSAPI\n");
+            rd_kafka_destroy(rk);
+            return 0;
+        }
+        EOF
+
+        gcc $(pkg-config --cflags rdkafka) test_gssapi.c -o test_gssapi $(pkg-config --libs rdkafka)
+        ./test_gssapi
+    - name: Test SASL plugins load only for GSSAPI clients
+      runs: |
+        # sasl-cyrus-lazy-client-init.patch: a PLAIN client must not load any
+        # cyrus-sasl plugin (or the Kerberos and crypto libraries they link);
+        # the first GSSAPI client must.
+        tee test_plugins.c <<'EOF'
+        #include <stdio.h>
+        #include <string.h>
+        #include <librdkafka/rdkafka.h>
+
+        static int sasl_plugins_mapped(void) {
+            char line[1024];
+            int found = 0;
+            FILE *f = fopen("/proc/self/maps", "r");
+            if (!f)
+                return -1;
+            while (fgets(line, sizeof(line), f))
+                if (strstr(line, "/sasl2/"))
+                    found = 1;
+            fclose(f);
+            return found;
+        }
+
+        static rd_kafka_t *client(const char *mech) {
+            char errstr[512];
+            rd_kafka_conf_t *conf = rd_kafka_conf_new();
+            rd_kafka_conf_set(conf, "security.protocol", "SASL_PLAINTEXT",
+                              errstr, sizeof(errstr));
+            rd_kafka_conf_set(conf, "sasl.mechanisms", mech,
+                              errstr, sizeof(errstr));
+            rd_kafka_conf_set(conf, "sasl.username", "user",
+                              errstr, sizeof(errstr));
+            rd_kafka_conf_set(conf, "sasl.password", "pass",
+                              errstr, sizeof(errstr));
+            rd_kafka_conf_set(conf, "sasl.kerberos.min.time.before.relogin",
+                              "0", errstr, sizeof(errstr));
+            rd_kafka_t *rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf,
+                                          errstr, sizeof(errstr));
+            if (!rk)
+                fprintf(stderr, "FAIL: %s: %s\n", mech, errstr);
+            return rk;
+        }
+
+        int main() {
+            rd_kafka_t *plain = client("PLAIN");
+            if (!plain)
+                return 1;
+            if (sasl_plugins_mapped() != 0) {
+                fprintf(stderr, "FAIL: a PLAIN client loaded SASL plugins\n");
+                return 1;
+            }
+            printf("OK: PLAIN client loads no SASL plugins\n");
+
+            rd_kafka_t *gssapi = client("GSSAPI");
+            if (!gssapi)
+                return 1;
+            if (sasl_plugins_mapped() != 1) {
+                fprintf(stderr, "FAIL: a GSSAPI client loaded no SASL plugins\n");
+                return 1;
+            }
+            printf("OK: GSSAPI client loads SASL plugins\n");
+
+            rd_kafka_destroy(gssapi);
+            rd_kafka_destroy(plain);
+            return 0;
+        }
+        EOF
+
+        gcc $(pkg-config --cflags rdkafka) test_plugins.c -o test_plugins $(pkg-config --libs rdkafka)
+        ./test_plugins

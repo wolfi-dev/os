@@ -1,0 +1,681 @@
+package:
+  name: godot-3
+  version: "3.6.3"
+  epoch: 0
+  description: Godot Engine 3, the long-term support release of the 2D and 3D game engine and its editor
+  copyright:
+    # Godot is MIT. The rest covers the third-party code that stays built in
+    # (see the build step), the CA bundle in the export templates, and the
+    # fonts and logo embedded in the binaries, as listed in upstream's
+    # COPYRIGHT.txt.
+    - license: MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND Bitstream-Vera AND CC-BY-4.0 AND CC0-1.0 AND MPL-2.0 AND OFL-1.1 AND Unlicense AND Zlib
+  resources:
+    cpu: "16"
+    memory: 32Gi
+  test-resources:
+    cpu: "2"
+    memory: 4Gi
+  dependencies:
+    provides:
+      - godot=${{package.full-version}}
+    runtime:
+      # The editor's TLS reads this bundle (system_certs_path).
+      - ca-certificates-bundle
+      # Godot loads the audio and udev libraries with dlopen().
+      - so:libasound.so.2
+      - so:libpulse.so.0
+      - so:libudev.so.1
+
+vars:
+  glibc-version: "2.44"
+
+environment:
+  contents:
+    packages:
+      - alsa-lib-dev
+      - build-base
+      - busybox
+      - freetype-dev
+      - glibc-${{vars.glibc-version}}-dev
+      - libglvnd-dev
+      - libogg-dev
+      - libpng-dev
+      - libtheora-dev
+      - libudev-dev
+      - libvorbis-dev
+      - libvpx-dev
+      - libwebp-dev
+      - libx11-dev
+      - libxcursor-dev
+      - libxext-dev
+      - libxi-dev
+      - libxinerama-dev
+      - libxrandr-dev
+      - libxrender-dev
+      - opus-dev
+      - pcre2-dev
+      - pulseaudio-dev
+      - scons
+      - wslay-dev
+      - zlib-dev
+      - zstd-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/godotengine/godot
+      tag: ${{package.version}}-stable
+      expected-commit: a3378686f7196db78d7b3cc7947f72a13bc4864c
+
+  # Godot 3's X11 platform links its executables with -no-pie. Link them as
+  # position-independent executables, the toolchain's default, as its server
+  # platform and Godot 4 do by themselves.
+  - uses: sed
+    with:
+      path: platform/x11/detect.py
+      pattern: '"-no-pie"'
+      replacement: '"-pie"'
+
+  # Godot 3 never calls opusfile. Its opus module only builds the library for
+  # WebM playback, which uses libopus alone, yet builtin_opus=no asks
+  # pkg-config for both. Ask for libopus alone.
+  - uses: sed
+    with:
+      path: platform/x11/detect.py platform/server/detect.py
+      pattern: pkg-config opus opusfile
+      replacement: pkg-config opus
+
+  - name: Build and install the editors, the Linux export templates and the GDNative headers
+    runs: |
+      # Shown in `godot --version`, in place of the default "custom_build".
+      export BUILD_NAME=chainguard
+
+      # Godot 3 takes the architecture from this option, not from the build
+      # host, and names the x86_64 export templates "64".
+      case "${{build.arch}}" in
+        x86_64) arch=x86_64 template_arch=64 ;;
+        aarch64) arch=arm64 template_arch=arm64 ;;
+        *) echo "unsupported architecture: ${{build.arch}}" >&2; exit 1 ;;
+      esac
+
+      # production=yes is upstream's release configuration (LTO, no debug
+      # symbols). use_static_cpp=no links the system libstdc++ instead of a
+      # static copy, which is the default.
+      #
+      # system_certs_path makes the editor read the system CA bundle. The
+      # export templates keep the built-in bundle: an exported project has no
+      # other default.
+      #
+      # Each builtin_*=no option replaces a copy under thirdparty/ with the
+      # APK. The libraries that stay built in have no APK (bullet, embree,
+      # mbedtls, miniupnpc, recast, rvo2, squish, xatlas) or carry
+      # Godot-specific changes (enet, minizip).
+      build() {
+        scons -j"$(nproc)" \
+          arch="$arch" \
+          production=yes \
+          progress=no \
+          use_static_cpp=no \
+          system_certs_path=/etc/ssl/certs/ca-certificates.crt \
+          builtin_freetype=no \
+          builtin_libogg=no \
+          builtin_libpng=no \
+          builtin_libtheora=no \
+          builtin_libvorbis=no \
+          builtin_libvpx=no \
+          builtin_libwebp=no \
+          builtin_opus=no \
+          builtin_pcre2=no \
+          builtin_wslay=no \
+          builtin_zlib=no \
+          builtin_zstd=no \
+          "$@"
+      }
+      # speech-dispatcher has no APK.
+      build platform=x11 speechd=no tools=yes target=release_debug
+      build platform=x11 speechd=no tools=no target=release
+      build platform=x11 speechd=no tools=no target=release_debug
+      # The "server" platform has no window, renderer or audio output. With
+      # tools=yes it is the editor that upstream publishes as its headless
+      # build.
+      build platform=server tools=yes target=release_debug
+
+      install -Dm755 "bin/godot.x11.opt.tools.$arch" "${{targets.destdir}}/usr/bin/godot"
+      install -Dm755 "bin/godot_server.x11.opt.tools.$arch" "${{targets.destdir}}/usr/bin/godot-headless"
+
+      # The editor looks for these names in a directory named after its
+      # version.
+      templates="${{targets.destdir}}/usr/share/godot/templates/${{package.version}}.stable"
+      install -Dm755 "bin/godot.x11.opt.$arch" "$templates/linux_x11_${template_arch}_release"
+      install -Dm755 "bin/godot.x11.opt.debug.$arch" "$templates/linux_x11_${template_arch}_debug"
+
+      # The editor describes its own API for GDNative bindings. The headless
+      # editor does it without a display, and the -dev test checks that the
+      # X11 editor writes the same. Godot writes its data directories under
+      # HOME.
+      HOME="$(mktemp -d)" "bin/godot_server.x11.opt.tools.$arch" --gdnative-generate-json-api "$PWD/api.json"
+
+      # The headers and API descriptions, laid out as in upstream's
+      # godot-headers repository. The build generated
+      # gdnative_api_struct.gen.h next to the other headers.
+      mkdir -p "${{targets.destdir}}/usr/include/godot"
+      cp -r modules/gdnative/include/* "${{targets.destdir}}/usr/include/godot/"
+      install -Dm644 -t "${{targets.destdir}}/usr/include/godot" modules/gdnative/gdnative_api.json api.json
+
+  - name: Install the desktop files, licenses and documentation
+    runs: |
+      install -Dm644 -t "${{targets.destdir}}/usr/share/applications" misc/dist/linux/org.godotengine.Godot.desktop
+      install -Dm644 -t "${{targets.destdir}}/usr/share/metainfo" misc/dist/linux/org.godotengine.Godot.appdata.xml
+      install -Dm644 -t "${{targets.destdir}}/usr/share/mime/packages" misc/dist/linux/org.godotengine.Godot.xml
+      install -Dm644 icon.svg "${{targets.destdir}}/usr/share/icons/hicolor/scalable/apps/godot.svg"
+
+      install -Dm644 -t "${{targets.destdir}}/usr/share/licenses/${{package.name}}" LICENSE.txt COPYRIGHT.txt LOGO_LICENSE.md
+
+      install -Dm644 -t "${{targets.destdir}}/usr/share/man/man6" misc/dist/linux/godot.6
+      install -Dm644 -t "${{targets.destdir}}/usr/share/doc/${{package.name}}" README.md CHANGELOG.md
+      install -Dm644 -t "${{targets.destdir}}/usr/share/doc/${{package.name}}/classes" \
+        doc/classes/*.xml modules/*/doc_classes/*.xml
+
+  - uses: strip
+
+subpackages:
+  # The editor looks for export templates only in its data directory,
+  # $XDG_DATA_HOME/godot/templates/<version> (under ~/.local/share by
+  # default), and never in a system directory. To use these, link
+  # /usr/share/godot/templates/<version> there, as the test below does, or
+  # set the custom template paths in the export preset.
+  - name: ${{package.name}}-export-templates-linux
+    description: Godot Engine 3 export templates for Linux, to link into the editor's templates data directory
+    dependencies:
+      provides:
+        - godot-export-templates-linux=${{package.full-version}}
+      runtime:
+        # Godot loads the audio and udev libraries with dlopen().
+        - so:libasound.so.2
+        - so:libpulse.so.0
+        - so:libudev.so.1
+    pipeline:
+      - runs: |
+          mkdir -p "${{targets.contextdir}}/usr/share"
+          mv "${{targets.destdir}}/usr/share/godot" "${{targets.contextdir}}/usr/share/"
+          install -Dm644 -t "${{targets.contextdir}}/usr/share/licenses/${{subpkg.name}}" LICENSE.txt COPYRIGHT.txt LOGO_LICENSE.md
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}
+            - mesa
+            - mesa-glx
+            - xkbcomp
+            - xkeyboard-config
+            - xvfb-run
+      pipeline:
+        - uses: test/tw/ldd-check
+        - name: Export a project with the installed templates and run it
+          runs: |
+            case "$(uname -m)" in
+              x86_64) arch=x86_64 ;;
+              aarch64) arch=arm64 ;;
+            esac
+
+            # Put the templates where the editor looks for them.
+            mkdir -p "$HOME/.local/share/godot/templates"
+            ln -s /usr/share/godot/templates/${{package.version}}.stable "$HOME/.local/share/godot/templates/"
+
+            mkdir -p /tmp/project /tmp/export
+            cd /tmp/project
+            cat > project.godot <<'EOF'
+            config_version=4
+
+            [application]
+
+            config/name="Export test"
+            run/main_scene="res://main.tscn"
+            EOF
+            cat > main.tscn <<'EOF'
+            [gd_scene load_steps=2 format=2]
+
+            [ext_resource path="res://main.gd" type="Script" id=1]
+
+            [node name="Main" type="Node"]
+            script = ExtResource( 1 )
+            EOF
+            cat > main.gd <<'EOF'
+            extends Node
+
+            func _ready():
+                print("exported debug=%s sum=%d" % [OS.is_debug_build(), 6 * 7])
+                get_tree().quit()
+            EOF
+            cat > export_presets.cfg <<EOF
+            [preset.0]
+
+            name="Linux"
+            platform="Linux/X11"
+            runnable=true
+            custom_features=""
+            export_filter="all_resources"
+            include_filter=""
+            exclude_filter=""
+            export_path=""
+
+            [preset.0.options]
+
+            binary_format/embed_pck=true
+            binary_format/architecture="$arch"
+            EOF
+
+            # Godot 3 needs a display, even to export.
+            xvfb-run -a godot --audio-driver Dummy --path /tmp/project --export Linux "/tmp/export/release.$arch"
+            xvfb-run -a godot --audio-driver Dummy --path /tmp/project --export-debug Linux "/tmp/export/debug.$arch"
+
+            # The release template is not a debug build; the debug template is.
+            timeout 300 xvfb-run -a "/tmp/export/release.$arch" --audio-driver Dummy > /tmp/export/release.log
+            cat /tmp/export/release.log
+            grep -Fx "exported debug=False sum=42" /tmp/export/release.log
+            timeout 300 xvfb-run -a "/tmp/export/debug.$arch" --audio-driver Dummy > /tmp/export/debug.log
+            cat /tmp/export/debug.log
+            grep -Fx "exported debug=True sum=42" /tmp/export/debug.log
+
+  # The X11 editor needs a display for everything. This is the editor built
+  # for upstream's "server" platform, which has no window, renderer or audio
+  # output: it exports projects and runs scripts where there is no display.
+  - name: ${{package.name}}-headless
+    description: Godot Engine 3 editor without a display, for exporting projects and running scripts
+    dependencies:
+      runtime:
+        # The editor's TLS reads this bundle (system_certs_path).
+        - ca-certificates-bundle
+    pipeline:
+      - runs: |
+          mkdir -p "${{targets.contextdir}}/usr/bin"
+          mv "${{targets.destdir}}/usr/bin/godot-headless" "${{targets.contextdir}}/usr/bin/"
+          install -Dm644 -t "${{targets.contextdir}}/usr/share/licenses/${{subpkg.name}}" LICENSE.txt COPYRIGHT.txt LOGO_LICENSE.md
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}-export-templates-linux
+      pipeline:
+        - uses: test/tw/ldd-check
+        - name: Export a project without a display and run the exported packs
+          runs: |
+            case "$(uname -m)" in
+              x86_64) arch=x86_64 template_arch=64 ;;
+              aarch64) arch=arm64 template_arch=arm64 ;;
+            esac
+            templates=/usr/share/godot/templates/${{package.version}}.stable
+
+            # Put the templates where the editor looks for them.
+            mkdir -p "$HOME/.local/share/godot/templates"
+            ln -s "$templates" "$HOME/.local/share/godot/templates/"
+
+            mkdir -p /tmp/project /tmp/export
+            cd /tmp/project
+            cat > project.godot <<'EOF'
+            config_version=4
+
+            [application]
+
+            config/name="Headless export test"
+            run/main_scene="res://main.tscn"
+            EOF
+            cat > main.tscn <<'EOF'
+            [gd_scene load_steps=3 format=2]
+
+            [ext_resource path="res://main.gd" type="Script" id=1]
+            [ext_resource path="res://icon.svg" type="Texture" id=2]
+
+            [node name="Main" type="Sprite"]
+            texture = ExtResource( 2 )
+            script = ExtResource( 1 )
+            EOF
+            cat > main.gd <<'EOF'
+            extends Sprite
+
+            func _ready():
+                print("exported texture=%dx%d sum=%d" % [texture.get_width(), texture.get_height(), 6 * 7])
+                get_tree().quit()
+            EOF
+            cat > export_presets.cfg <<EOF
+            [preset.0]
+
+            name="Linux"
+            platform="Linux/X11"
+            runnable=true
+            custom_features=""
+            export_filter="all_resources"
+            include_filter=""
+            exclude_filter=""
+            export_path=""
+
+            [preset.0.options]
+
+            binary_format/embed_pck=false
+            binary_format/architecture="$arch"
+            EOF
+            cat > icon.svg <<'EOF'
+            <svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><rect width="48" height="32" fill="#478cbf"/></svg>
+            EOF
+
+            # While it exports, the headless editor reports "VisualServer
+            # attempted to free a NULL RID" several hundred times. Upstream's
+            # own headless build does the same.
+            godot-headless --path /tmp/project --export Linux "/tmp/export/release.$arch"
+            godot-headless --path /tmp/project --export-debug Linux "/tmp/export/debug.$arch"
+
+            # With the pack kept in its own file, each exported executable is
+            # the matching template, unchanged.
+            cmp "/tmp/export/release.$arch" "$templates/linux_x11_${template_arch}_release"
+            cmp "/tmp/export/debug.$arch" "$templates/linux_x11_${template_arch}_debug"
+
+            # The exported executables need a display. The headless editor
+            # runs their packs without one.
+            for build in release debug; do
+              timeout 300 godot-headless --main-pack "/tmp/export/$build.pck" > "/tmp/export/$build.log"
+              cat "/tmp/export/$build.log"
+              grep -Fx "exported texture=48x32 sum=42" "/tmp/export/$build.log"
+            done
+
+  # Godot 3 has no GDExtension; GDNative is its interface for native code.
+  # /usr/include/godot is what godot-cpp's 3.x branch takes as headers_dir.
+  - name: ${{package.name}}-dev
+    description: Godot Engine 3 GDNative headers and API descriptions
+    dependencies:
+      provides:
+        - godot-dev=${{package.full-version}}
+    pipeline:
+      - uses: split/dev
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}
+            - build-base
+            - mesa
+            - mesa-glx
+            - xkbcomp
+            - xkeyboard-config
+            - xvfb-run
+      pipeline:
+        - uses: test/tw/devpackage
+        - name: The API description matches what the installed editor dumps
+          runs: |
+            timeout 300 xvfb-run -a godot --audio-driver Dummy --gdnative-generate-json-api /tmp/api.json
+            cmp /tmp/api.json /usr/include/godot/api.json
+        - name: Build a GDNative library against the headers and load it
+          runs: |
+            mkdir -p /tmp/gdnative
+            cd /tmp/gdnative
+            cat > probe.c <<'EOF'
+            #include <gdnative_api_struct.gen.h>
+
+            void godot_gdnative_init(godot_gdnative_init_options *p_options) {
+                const godot_gdnative_core_api_struct *api = p_options->api_struct;
+                godot_string message;
+                api->godot_string_new(&message);
+                api->godot_string_parse_utf8(&message, "library loaded");
+                api->godot_print(&message);
+                api->godot_string_destroy(&message);
+            }
+
+            void godot_gdnative_terminate(godot_gdnative_terminate_options *p_options) {
+            }
+            EOF
+            gcc -shared -fPIC -I/usr/include/godot -o libprobe.so probe.c
+            cat > probe.gd <<'EOF'
+            extends SceneTree
+
+            func _init():
+                var config = ConfigFile.new()
+                config.set_value("entry", "X11.64", "res://libprobe.so")
+                var library = GDNativeLibrary.new()
+                library.config_file = config
+                var gdnative = GDNative.new()
+                gdnative.library = library
+                print("initialize=%s" % gdnative.initialize())
+                gdnative.terminate()
+                quit()
+            EOF
+
+            timeout 300 xvfb-run -a godot --audio-driver Dummy -s probe.gd > probe.log
+            cat probe.log
+            grep -Fx "library loaded" probe.log
+            grep -Fx "initialize=True" probe.log
+
+  - name: ${{package.name}}-doc
+    description: Godot Engine 3 man page and class reference
+    dependencies:
+      provides:
+        - godot-doc=${{package.full-version}}
+    pipeline:
+      - uses: split/alldocs
+    test:
+      pipeline:
+        - uses: test/tw/docs
+        - uses: test/tw/xml-syntax-check
+          with:
+            path: usr/share/doc/${{package.name}}/classes
+
+update:
+  enabled: true
+  github:
+    identifier: godotengine/godot
+    strip-suffix: -stable
+    tag-filter-prefix: "3."
+
+test:
+  environment:
+    contents:
+      packages:
+        - ffmpeg
+        - mesa
+        - mesa-glx
+        - ttf-dejavu
+        - xkbcomp
+        - xkeyboard-config
+        - xvfb-run
+  pipeline:
+    - uses: test/tw/ldd-check
+    - name: Run a script that uses the system libraries
+      runs: |
+        mkdir -p /tmp/selftest
+        cd /tmp/selftest
+        head -c 65536 /usr/bin/godot > payload.bin
+
+        cat > selftest.gd <<'EOF'
+        extends SceneTree
+
+        var failures = 0
+
+        func check(what, ok):
+            if ok:
+                print("ok: ", what)
+            else:
+                failures += 1
+                print("FAIL: ", what)
+
+        func _init():
+            var file = File.new()
+            file.open("payload.bin", File.READ)
+            var payload = file.get_buffer(file.get_len())
+            file.close()
+            check("payload read", payload.size() == 65536)
+
+            # zlib and zstd.
+            for mode in [File.COMPRESSION_DEFLATE, File.COMPRESSION_GZIP, File.COMPRESSION_ZSTD]:
+                var packed = payload.compress(mode)
+                check("compression mode %d" % mode, packed.size() > 0 and packed.decompress(payload.size(), mode) == payload)
+
+            # pcre2.
+            var regex = RegEx.new()
+            regex.compile("(?<major>\\d+)\\.(?<minor>\\d+)")
+            var found = regex.search("engine 12.34 stable")
+            check("regex", found != null and found.get_string("major") == "12" and found.get_string("minor") == "34")
+
+            # libpng.
+            var image = Image.new()
+            image.create(16, 16, false, Image.FORMAT_RGBA8)
+            image.fill(Color(1, 0, 0))
+            image.lock()
+            image.set_pixel(3, 5, Color(0, 0, 1))
+            image.unlock()
+            image.save_png("image.png")
+            var loaded = Image.new()
+            check("image.png load", loaded.load("image.png") == OK and loaded.get_size() == Vector2(16, 16))
+            loaded.lock()
+            check("image.png pixels", loaded.get_pixel(3, 5) == Color(0, 0, 1) and loaded.get_pixel(0, 0) == Color(1, 0, 0))
+            loaded.unlock()
+
+            # freetype.
+            var font_data = DynamicFontData.new()
+            font_data.font_path = "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf"
+            var font = DynamicFont.new()
+            font.font_data = font_data
+            font.size = 16
+            check("font", font.get_string_size("Godot Engine").x > font.get_string_size("Godot").x and font.get_string_size("Godot").x > 0)
+
+            print("selftest failures=%d" % failures)
+            quit(failures)
+        EOF
+
+        # Godot 3 needs a display, even to run a script. timeout: a script
+        # that fails before quit() would idle forever.
+        timeout 300 xvfb-run -a godot --audio-driver Dummy -s selftest.gd > selftest.log
+        cat selftest.log
+        grep -Fx "selftest failures=0" selftest.log
+    - name: Import a project, export its pack and run the pack
+      runs: |
+        mkdir -p /tmp/project
+        cd /tmp/project
+        cat > project.godot <<'EOF'
+        config_version=4
+
+        [application]
+
+        config/name="Pack test"
+        run/main_scene="res://main.tscn"
+        EOF
+        cat > main.tscn <<'EOF'
+        [gd_scene load_steps=3 format=2]
+
+        [ext_resource path="res://main.gd" type="Script" id=1]
+        [ext_resource path="res://icon.svg" type="Texture" id=2]
+
+        [node name="Main" type="Sprite"]
+        texture = ExtResource( 2 )
+        script = ExtResource( 1 )
+        EOF
+        cat > main.gd <<'EOF'
+        extends Sprite
+
+        func _ready():
+            print("pack texture=%dx%d" % [texture.get_width(), texture.get_height()])
+            get_tree().quit()
+        EOF
+        cat > export_presets.cfg <<'EOF'
+        [preset.0]
+
+        name="Linux"
+        platform="Linux/X11"
+        runnable=true
+        custom_features=""
+        export_filter="all_resources"
+        include_filter=""
+        exclude_filter=""
+        export_path=""
+
+        [preset.0.options]
+
+        binary_format/embed_pck=false
+        EOF
+        cat > icon.svg <<'EOF'
+        <svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><rect width="48" height="32" fill="#478cbf"/></svg>
+        EOF
+
+        xvfb-run -a godot --audio-driver Dummy --path /tmp/project --export-pack Linux /tmp/project.pck
+        timeout 300 xvfb-run -a godot --audio-driver Dummy --main-pack /tmp/project.pck > /tmp/project.log
+        cat /tmp/project.log
+        grep -Fx "pack texture=48x32" /tmp/project.log
+    - name: Play video files and check the decoded picture and sound
+      runs: |
+        mkdir -p /tmp/media
+        cd /tmp/media
+
+        # A red picture with a 440 Hz tone, as VP8 and Opus in WebM (libvpx
+        # and libopus), and a blue picture with an 880 Hz tone, as Theora and
+        # Vorbis in Ogg (libtheora, libvorbis and libogg).
+        ffmpeg -loglevel error -f lavfi -i color=c=red:s=64x64:r=10 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+          -t 60 -ac 2 -c:v libvpx -c:a libopus tone.webm
+        ffmpeg -loglevel error -f lavfi -i color=c=blue:s=64x64:r=10 -f lavfi -i sine=frequency=880:sample_rate=48000 \
+          -t 60 -ac 2 -c:v libtheora -c:a libvorbis tone.ogv
+
+        cat > media.gd <<'EOF'
+        extends SceneTree
+
+        # File, colour of its picture, frequency of its tone.
+        var files = [["res://tone.webm", Color(1, 0, 0), 440], ["res://tone.ogv", Color(0, 0, 1), 880]]
+        var index = -1
+        var player = null
+        var spectrum = null
+        var elapsed = 0.0
+        var failures = 0
+
+        func _init():
+            AudioServer.add_bus_effect(0, AudioEffectSpectrumAnalyzer.new())
+            spectrum = AudioServer.get_bus_effect_instance(0, 0)
+
+        func next_file():
+            if player != null:
+                player.stop()
+                player.queue_free()
+                player = null
+            index += 1
+            elapsed = 0.0
+            if index == files.size():
+                print("media failures=%d" % failures)
+                quit()
+                return
+            player = VideoPlayer.new()
+            player.stream = load(files[index][0])
+            get_root().add_child(player)
+            player.play()
+
+        func _idle(delta):
+            if player == null:
+                next_file()
+                return false
+            elapsed += delta
+
+            # The sound that reaches the audio bus: loud at the file's tone,
+            # quiet far from it.
+            var hz = files[index][2]
+            var tone = spectrum.get_magnitude_for_frequency_range(hz - 50, hz + 50).length()
+            var other = spectrum.get_magnitude_for_frequency_range(2000, 8000).length()
+
+            # The picture: the middle pixel of the current frame.
+            var pixel = Color(0, 0, 0)
+            var texture = player.get_video_texture()
+            if texture != null and texture.get_width() == 64:
+                var image = texture.get_data()
+                if image != null and not image.is_empty():
+                    image.lock()
+                    pixel = image.get_pixel(32, 32)
+                    image.unlock()
+            var colour = files[index][1]
+            var picture = abs(pixel.r - colour.r) < 0.2 and abs(pixel.g - colour.g) < 0.2 and abs(pixel.b - colour.b) < 0.2
+
+            var state = "%s after %.2f s: tone=%.4f other=%.5f pixel=%s" % [files[index][0], elapsed, tone, other, pixel.to_html(false)]
+            if picture and tone > 0.01 and tone > 20 * other:
+                print("ok: ", state)
+                next_file()
+            elif elapsed > 60:
+                failures += 1
+                print("FAIL: ", state)
+                next_file()
+            return false
+        EOF
+
+        timeout 300 xvfb-run -a godot --audio-driver Dummy -s media.gd > media.log
+        cat media.log
+        grep -Fx "media failures=0" media.log

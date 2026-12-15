@@ -1,7 +1,7 @@
 package:
   name: abseil-cpp
   version: "20260817.0" # On update, please check if -fdelete-null-pointer-checks is still required
-  epoch: 7 # upstream-tests/ctest
+  epoch: 8 # move test-helper dev files out of abseil-cpp-dev
   description: Abseil Common Libraries (C++)
   copyright:
     - license: Apache-2.0
@@ -127,6 +127,74 @@ subpackages:
       pipeline:
         - uses: test/tw/ldd-check
 
+  # The test-helper .so symlinks and .pc files would otherwise land in
+  # ${{package.name}}-dev, and consumers that link every /usr/lib/libabsl_*.so
+  # (grpcio's setup.py) would pick up gtest/gmock-linked helpers at runtime.
+  - name: ${{package.name}}-test-helpers-dev
+    description: ${{package.name}} development files for the test-support libraries
+    dependencies:
+      runtime:
+        - ${{package.name}}-dev=${{package.full-version}}
+        - gtest-dev # the test-helper headers include gtest/gmock
+        - libabsl${{vars.soversion}}-test-helpers=${{package.full-version}}
+    pipeline:
+      - runs: |
+          src=${{targets.outdir}}/libabsl${{vars.soversion}}/usr/lib
+          dst=${{targets.contextdir}}/usr/lib
+          mkdir -p "$dst/pkgconfig"
+          n=0
+          for f in ${{targets.outdir}}/libabsl${{vars.soversion}}-test-helpers/usr/lib/*.so.*; do
+              lib=$(basename "$f")
+              lib=${lib%%.so.*}
+              mv "$src/$lib.so" "$dst/"
+              mv "$src/pkgconfig/${lib#lib}.pc" "$dst/pkgconfig/"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "no test-support libraries to move"; exit 1; }
+          # Header-only test targets whose .pc Requires a moved one go too,
+          # so no .pc left in ${{package.name}}-dev dangles.
+          again=1
+          while [ "$again" = 1 ]; do
+              again=0
+              for pc in "$src"/pkgconfig/*.pc; do
+                  req=" $(sed -n 's/^Requires[^:]*://p' "$pc" | tr ',\n' '  ') "
+                  for m in "$dst"/pkgconfig/*.pc; do
+                      case "$req" in
+                          *" $(basename "$m" .pc) "*)
+                              mv "$pc" "$dst/pkgconfig/"
+                              again=1
+                              break
+                              ;;
+                      esac
+                  done
+              done
+          done
+          echo "moved $n test-support libraries and $(ls "$dst"/pkgconfig | wc -l) .pc files"
+    test:
+      environment:
+        contents:
+          packages:
+            - build-base
+      pipeline:
+        - uses: test/pkgconf
+        - uses: test/tw/symlink-check
+        - name: Link a gtest against absl_status_matchers through pkg-config
+          runs: |
+            cat > t.cc <<'EOF'
+            #include <absl/status/status.h>
+            #include <absl/status/status_matchers.h>
+            #include <gmock/gmock.h>
+            #include <gtest/gtest.h>
+            TEST(StatusMatchers, IsOk) {
+              EXPECT_THAT(absl::OkStatus(), absl_testing::IsOk());
+              EXPECT_THAT(absl::NotFoundError("x"),
+                          absl_testing::StatusIs(absl::StatusCode::kNotFound));
+            }
+            EOF
+            g++ -std=c++17 $(pkg-config --cflags absl_status_matchers gmock_main) t.cc \
+              -o t $(pkg-config --libs absl_status_matchers gmock_main)
+            ./t
+
   - name: ${{package.name}}-static
     description: ${{package.name}} static libraries
     dependencies:
@@ -220,6 +288,8 @@ subpackages:
         # libraries. They satisfy every so: dependency here on their own.
         # Without these pins, apk can install one of them with this -dev.
         - libabsl${{vars.soversion}}=${{package.full-version}}
+        # lib/cmake/absl still imports the test-helper targets, and
+        # find_package(absl) fails unless their versioned .so files exist.
         - libabsl${{vars.soversion}}-test-helpers=${{package.full-version}}
     description: ${{package.name}} dev
     pipeline:
@@ -233,11 +303,48 @@ subpackages:
         contents:
           packages:
             - build-base
+            - cmake
+            - samurai
       pipeline:
         - uses: test/pkgconf
         - uses: test/tw/ldd-check
           with:
             packages: ${{subpkg.name}}
+        - name: No libabsl_*.so resolves to a test-support library
+          runs: |
+            n=0
+            for f in /usr/lib/libabsl_*.so; do
+              owner=$(apk info -qW "$(readlink -f "$f")")
+              case "$owner" in
+                libabsl${{vars.soversion}}-test-helpers)
+                  echo "$f points into $owner; move it to ${{package.name}}-test-helpers-dev"
+                  exit 1
+                  ;;
+                libabsl${{vars.soversion}}) ;;
+                *) echo "$f: unexpected owner '$owner'"; exit 1 ;;
+              esac
+              n=$((n + 1))
+            done
+            [ "$n" -gt 0 ] || { echo "no libabsl_*.so found"; exit 1; }
+            echo "checked $n libabsl_*.so"
+        - name: find_package(absl) without ${{package.name}}-test-helpers-dev
+          runs: |
+            mkdir -p proj
+            cat > proj/CMakeLists.txt <<'EOF'
+            cmake_minimum_required(VERSION 3.16)
+            project(t CXX)
+            set(CMAKE_CXX_STANDARD 17)
+            find_package(absl CONFIG REQUIRED)
+            add_executable(t t.cc)
+            target_link_libraries(t absl::strings)
+            EOF
+            cat > proj/t.cc <<'EOF'
+            #include <absl/strings/str_cat.h>
+            int main() { return absl::StrCat("a", "b") == "ab" ? 0 : 1; }
+            EOF
+            cmake -S proj -B build -G Ninja
+            cmake --build build
+            ./build/t
         - name: Test abseil header compilation and linkage
           runs: |
             # Create a test program that uses Abseil string utilities

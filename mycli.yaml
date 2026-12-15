@@ -1,7 +1,7 @@
 package:
   name: mycli
   version: "2.33.2"
-  epoch: 0 # glibc: 2.43->2.44
+  epoch: 1 # DELI-5159: system cryptography, no pycryptodomex
   description: "A Terminal Client for MySQL with AutoCompletion and Syntax Highlighting"
   copyright:
     - license: BSD-3-Clause
@@ -11,6 +11,11 @@ package:
   resources:
     cpu: "2"
     memory: 4Gi
+  dependencies:
+    runtime:
+      # Built against the system OpenSSL; the PyPI wheel links its own copy
+      # statically, so the venv drops it and falls through to this apk.
+      - py${{vars.python-version}}-cryptography
 
 vars:
   openssl-version: "4.0"
@@ -26,6 +31,8 @@ environment:
       - glibc-2.44-dev
       - libffi-dev
       - openssl-${{vars.openssl-version}}-dev
+      # Replaces the statically linked PyPI cryptography wheel
+      - py${{vars.python-version}}-cryptography
       - python-${{vars.python-version}}-dev
       - uv
       - wolfi-base
@@ -40,10 +47,33 @@ pipeline:
       tag: v${{package.version}}
       expected-commit: 3c318aa063fe633d1d7715024230d26a475278ef
 
+  - uses: patch
+    with:
+      # .mylogin.cnf AES-ECB via cryptography instead of pycryptodomex
+      patches: use-cryptography-for-mylogin.patch
+
+  - runs: |
+      # pycryptodomex is only used by the call site patched above
+      sed -i '/"pycryptodomex/d' pyproject.toml
+      if grep -qi pycryptodome pyproject.toml; then
+        echo "pycryptodomex still required by pyproject.toml" >&2
+        exit 1
+      fi
+
   - runs: |
       # CVE remediation
       sed -i 's/"Pygments ~= 2.19.2",/"Pygments ~= 2.20.0",/' pyproject.toml
       sed -i 's/"sqlparse >= 0.3.0,<0.6.0",/"sqlparse >= 0.3.0,<0.6.1",/' pyproject.toml
+
+  - runs: |
+      # Upstream's rolling "exclude-newer = '1 week'" hides pinned deps that
+      # reached the index within the last week, so the build breaks by date
+      sed -i '/^[[:space:]]*exclude-newer[[:space:]]*=/d' pyproject.toml
+      # Catch spellings the sed misses (quoted or dotted keys)
+      if grep -qE 'exclude-newer"?[[:space:]]*=' pyproject.toml; then
+        echo "exclude-newer still set in pyproject.toml" >&2
+        exit 1
+      fi
 
   - uses: auth/uv
     with:
@@ -70,14 +100,12 @@ pipeline:
 
   - runs: |
       # Create venv at final install path with explicit python version
-      uv venv "${{vars.venv-home}}" --python python${{vars.python-version}}
+      # system-site-packages lets the runtime reach py3.XX-cryptography
+      uv venv "${{vars.venv-home}}" --python python${{vars.python-version}} --system-site-packages
       source "${{vars.venv-home}}/bin/activate"
 
       # Install mycli and its dependencies into the venv
       uv pip install --no-compile .
-
-      # GHSA-537c-gmf6-5ccf: transitive cryptography resolves to 46.0.7; force the fixed wheel
-      uv pip install --no-compile --upgrade "cryptography>=48.0.1"
 
       # jaraco-functools (transitive dep via keyring) resolved to 4.5.0 in
       # the 2.7.0 build vs 4.6.0 in the 2.6.1 baseline; pin to avoid regression
@@ -89,6 +117,10 @@ pipeline:
 
       # Remove pip and virtualenv
       uv pip uninstall pip virtualenv
+
+      # Drop the static-OpenSSL cryptography wheel; py3.XX-cryptography
+      # from runtime deps provides it
+      uv pip uninstall cryptography
 
       # Fix uv lock file permissions (created world-writable by uv)
       chmod 644 "${{vars.venv-home}}/.lock"
@@ -113,6 +145,9 @@ update:
 test:
   pipeline:
     - uses: test/tw/ldd-check
+    - uses: test/py-bundled-crypto-check
+      with:
+        venv: ${{vars.venv-home}}
     - uses: test/tw/ver-check
       with:
         bins: mycli
@@ -164,4 +199,39 @@ test:
             print("Query test passed")
 
         print("All tests passed")
+        EOF
+    - name: Test crypto comes from the system cryptography apk
+      runs: |
+        cd "$(mktemp -d)"
+        "${{vars.venv-home}}/bin/python" <<'EOF'
+        import importlib.util
+        import os
+        import struct
+
+        import cryptography
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from mycli.config import open_mylogin_cnf
+
+        assert cryptography.__file__.startswith("/usr/lib/python${{vars.python-version}}/site-packages/"), cryptography.__file__
+        assert importlib.util.find_spec("Cryptodome") is None, "pycryptodomex is installed"
+
+        # Write a .mylogin.cnf the way mysql_config_editor does and read it back
+        key = os.urandom(20)
+        rkey = bytearray(16)
+        for i, b in enumerate(key):
+            rkey[i % 16] ^= b
+        enc = Cipher(algorithms.AES(bytes(rkey)), modes.ECB()).encryptor()
+        body = b""
+        lines = [b"[client]\n", b"user = chainguard\n", b"password = s3cret\n"]
+        for line in lines:
+            p = padding.PKCS7(128).padder()
+            ct = enc.update(p.update(line) + p.finalize())
+            body += struct.pack("<i", len(ct)) + ct
+        with open("mylogin.cnf", "wb") as f:
+            f.write(b"\0" * 4 + key + body)
+
+        text = open_mylogin_cnf("mylogin.cnf").read()
+        assert text == b"".join(lines).decode(), repr(text)
+        print("mylogin.cnf decrypted with", cryptography.__file__)
         EOF

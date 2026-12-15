@@ -1,7 +1,7 @@
 package:
   name: py3.14-grpcio-1.86
   version: "1.86.1"
-  epoch: 0 # link grpcio's roots.pem to the system CA bundle
+  epoch: 1 # cygrpc: -O2, --as-needed, no absl test libs, -dbg
   description: python 3.14 version of grpcio ${{vars.major-minor-version}}
   copyright:
     - license: Apache-2.0 AND BSD-3-Clause AND MIT
@@ -51,7 +51,7 @@ environment:
     CFLAGS: -DOPENSSL_NO_ENGINE
     CXXFLAGS: -DOPENSSL_NO_ENGINE
     # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=117739
-    GRPC_PYTHON_CFLAGS: "-std=c++17 -DOPENSSL_NO_ENGINE"
+    GRPC_PYTHON_CFLAGS: "-std=c++17 -O2 -DOPENSSL_NO_ENGINE"
     GRPC_PYTHON_BUILD_SYSTEM_CARES: "True"
     GRPC_PYTHON_BUILD_SYSTEM_OPENSSL: "True"
     GRPC_PYTHON_BUILD_SYSTEM_ZLIB: "True"
@@ -66,25 +66,37 @@ pipeline:
       tag: v${{package.version}}
       expected-commit: a06dd0e97b42bebc077fb49c369bffe8308c578e
 
-  # Same patches as os/grpc-1.85; OpenSSL 4 support is upstream in 1.85.
+  # The first two are as in os/grpc-1.85; openssl4-const-x509-name.patch matches the sed in os/grpc-1.86.
   - uses: patch
     with:
-      patches: system-absl-log-initialize.patch ssl-ctx-null-check.patch openssl4-const-x509-name.patch
+      patches: system-absl-log-initialize.patch ssl-ctx-null-check.patch openssl4-const-x509-name.patch system-absl-skip-test-helpers.patch
 
   - uses: py/pip-build-install
     with:
       python: python${{vars.python-version}}
+    environment:
+      # no-hardening.spec drops --as-needed; without it cygrpc links every libabsl_*.so.
+      LDFLAGS: -Wl,--as-needed
 
   - uses: ca-certificates/use-system-bundle
     with:
       files: ${{targets.contextdir}}/usr/lib/python${{vars.python-version}}/site-packages/grpc/_cython/_credentials/roots.pem
 
-  - uses: strip
+subpackages:
+  # split/debug strips cygrpc and moves its symbols here; no separate strip step.
+  - name: ${{package.name}}-dbg
+    description: ${{package.name}} debug symbols
+    pipeline:
+      - uses: split/debug
+    test:
+      pipeline:
+        - uses: test/tw/debugpackage
 
 test:
   environment:
     contents:
       packages:
+        - binutils
         - openssl-${{vars.openssl-version}}
   pipeline:
     - uses: test/tw/pip-check
@@ -102,6 +114,17 @@ test:
     - uses: test/uses-system-ca-bundle
       with:
         files: /usr/lib/python${{vars.python-version}}/site-packages/grpc/_cython/_credentials/roots.pem
+    - name: cygrpc links no gtest, gmock or abseil test-support library
+      runs: |
+        so=$(find "/usr/lib/python${{vars.python-version}}/site-packages/grpc/_cython" -name 'cygrpc*.so')
+        [ -n "$so" ] || { echo "no cygrpc*.so found"; exit 1; }
+        [ "$(printf '%s\n' "$so" | wc -l)" -eq 1 ] || { echo "more than one cygrpc*.so: $so"; exit 1; }
+        dyn=$(readelf -d "$so") || { echo "readelf failed on $so"; exit 1; }
+        printf '%s\n' "$dyn" | grep -F '(NEEDED)' || { echo "readelf printed no NEEDED entries for $so"; exit 1; }
+        if printf '%s\n' "$dyn" | grep -E 'NEEDED.*\[lib(gtest|gmock|absl_(.*_test_.*|.*_testing|test_.*|scoped_mock_log|status_matchers))\.so'; then
+          echo "cygrpc links gtest, gmock or an abseil test-support library"
+          exit 1
+        fi
 
 update:
   enabled: true

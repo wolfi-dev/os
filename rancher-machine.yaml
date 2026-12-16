@@ -6,7 +6,7 @@ package:
   # docker/machine and upstream also archieved and deprecated. So it's OK to use the
   # master branch here.
   version: "0.15.0.146"
-  epoch: 2 # CVE-2026-97044
+  epoch: 3 # add -compat and -oci-entrypoint subpackages for the upstream image
   description: Machine management for a container-centric world
   copyright:
     - license: Apache-2.0
@@ -51,6 +51,101 @@ pipeline:
         -X github.com/rancher/machine/version.GitCommit=$(git rev-parse HEAD)
       go-package: go-1.27
 
+subpackages:
+  - name: ${{package.name}}-compat
+    description: Compatibility path for the rancher-machine binary in the upstream rancher/machine image
+    dependencies:
+      runtime:
+        - ${{package.name}}
+    pipeline:
+      - runs: |
+          # Upstream package/Dockerfile installs the binary at /usr/local/bin.
+          mkdir -p ${{targets.contextdir}}/usr/local/bin
+          ln -sf ../../bin/rancher-machine ${{targets.contextdir}}/usr/local/bin/rancher-machine
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}
+      pipeline:
+        - uses: test/tw/contains-files
+          with:
+            files: /usr/local/bin/rancher-machine
+        - uses: test/tw/symlink-check
+        - name: The compat path runs rancher-machine
+          runs: |
+            /usr/local/bin/rancher-machine --version | grep -F "rancher-machine version"
+
+  - name: ${{package.name}}-oci-entrypoint
+    description: Entrypoint scripts of the upstream rancher/machine image
+    dependencies:
+      runtime:
+        - ${{package.name}}
+        # entrypoint.sh and download_driver.sh run under /bin/sh and use
+        # sed, grep, tar, sha256sum and tee from busybox, curl to fetch
+        # drivers, file to detect the archive type, unzip for zip archives
+        # and c_rehash, which ca-certificates ships.
+        - busybox
+        - ca-certificates
+        - curl
+        - file
+        - unzip
+    pipeline:
+      - runs: |
+          # Upstream package/Dockerfile copies these scripts and the binary
+          # into /usr/local/bin and sets ENTRYPOINT ["entrypoint.sh"].
+          install -Dm755 package/entrypoint.sh ${{targets.contextdir}}/usr/local/bin/entrypoint.sh
+          install -Dm755 package/download_driver.sh ${{targets.contextdir}}/usr/local/bin/download_driver.sh
+    test:
+      pipeline:
+        - uses: test/tw/contains-files
+          with:
+            files: /usr/local/bin/entrypoint.sh /usr/local/bin/download_driver.sh
+        - uses: test/tw/shell-deps-check
+          with:
+            files: /usr/local/bin/entrypoint.sh /usr/local/bin/download_driver.sh
+            path: /usr/local/bin:/usr/bin
+        - name: entrypoint.sh passes arguments through to rancher-machine
+          runs: |
+            entrypoint.sh --version | grep -F "rancher-machine version"
+            cd "$(mktemp -d)" || exit 1
+            export MACHINE_STORAGE_PATH="$PWD/storage"
+            entrypoint.sh create --driver none --url=localhost compat-machine
+            entrypoint.sh ls | grep -F compat-machine
+            entrypoint.sh rm -f compat-machine
+        - name: entrypoint.sh installs a driver from --driver-download-url
+          runs: |
+            work="$(mktemp -d)"
+            cd "$work" || exit 1
+            mkdir src
+            printf '#!/bin/sh\necho fake-driver-ok\n' > src/docker-machine-driver-fake
+            chmod +x src/docker-machine-driver-fake
+            tar -C src -czf "$work/docker-machine-driver-fake.tar.gz" docker-machine-driver-fake
+            hash="$(sha256sum docker-machine-driver-fake.tar.gz | cut -d' ' -f1)"
+            mkdir run
+            cd run || exit 1
+            entrypoint.sh --driver-download-url="file://$work/docker-machine-driver-fake.tar.gz" \
+              --driver-hash="$hash" --version | grep -F "rancher-machine version"
+            test -x /usr/local/bin/docker-machine-driver-fake
+            docker-machine-driver-fake | grep -F fake-driver-ok
+        - name: entrypoint.sh rejects a driver with the wrong hash
+          runs: |
+            work="$(mktemp -d)"
+            cd "$work" || exit 1
+            mkdir src run
+            printf '#!/bin/sh\necho bad\n' > src/docker-machine-driver-bad
+            tar -C src -czf "$work/docker-machine-driver-bad.tar.gz" docker-machine-driver-bad
+            cd run || exit 1
+            if out="$(entrypoint.sh --driver-download-url="file://$work/docker-machine-driver-bad.tar.gz" \
+                --driver-hash=0000000000000000000000000000000000000000000000000000000000000000 --version 2>&1)"; then
+              echo "entrypoint.sh accepted a driver with a wrong hash" >&2
+              exit 1
+            fi
+            echo "$out" >&2
+            echo "$out" | grep -F "docker-machine-driver-bad.tar.gz failed sha256 checksum"
+            echo "$out" | grep -F "download of driver from file://$work/docker-machine-driver-bad.tar.gz failed"
+            test ! -e /usr/local/bin/docker-machine-driver-bad
+
 update:
   enabled: true
   ignore-regex-patterns:
@@ -78,21 +173,17 @@ test:
         version: ${{package.version}}
     - name: Create a machine using the none driver
       runs: |
-        set -euo pipefail
         rancher-machine create --driver none --url localhost test-machine
         rancher-machine ls | grep -F test-machine
     - name: Inspect the machine
       runs: |
-        set -euo pipefail
         rancher-machine inspect test-machine | grep -Fi '"DriverName": "none"'
     - name: Run non-invasive subcommands
       runs: |
-        set -euo pipefail
         rancher-machine url test-machine | grep -F "localhost"
         rancher-machine ip test-machine
     - name: Remove the machine
       runs: |
-        set -euo pipefail
         rancher-machine rm -f test-machine
         ! rancher-machine ls | grep -F test-machine
 

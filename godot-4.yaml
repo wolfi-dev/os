@@ -1,0 +1,571 @@
+package:
+  name: godot-4
+  version: "4.8"
+  epoch: 0
+  description: Godot Engine, a 2D and 3D game engine with an integrated editor
+  copyright:
+    # Godot is MIT. The rest covers the third-party code that stays built in
+    # (see the build step) and the fonts and logo embedded in the binaries,
+    # as listed in upstream's COPYRIGHT.txt.
+    - license: MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND CC-BY-4.0 AND CC0-1.0 AND OFL-1.1 AND Unlicense AND X11 AND Zlib
+  resources:
+    cpu: "32"
+    memory: 64Gi
+  test-resources:
+    cpu: "2"
+    memory: 4Gi
+  dependencies:
+    provides:
+      - godot=${{package.full-version}}
+    runtime:
+      # The build embeds no CA bundle (builtin_certs=no); TLS reads this one.
+      - ca-certificates-bundle
+      # Loaded with dlopen(): the OpenGL and Vulkan loaders by glad and volk,
+      # and udev by SDL, which finds game controllers through it.
+      - so:libEGL.so.1
+      - so:libGL.so.1
+      - so:libGLESv2.so.2
+      - so:libudev.so.1
+      - so:libvulkan.so.1
+
+vars:
+  glibc-version: "2.44"
+  # The Python that SCons runs on. Godot's build scripts import zstandard
+  # from it.
+  python-version: "3.13"
+
+environment:
+  contents:
+    packages:
+      - alsa-lib-dev
+      - brotli-dev
+      - build-base
+      - busybox
+      - dbus-dev
+      - fontconfig-dev
+      - freetype-dev
+      - glibc-${{vars.glibc-version}}-dev
+      - glslang-dev
+      - graphite2-dev
+      - harfbuzz-dev
+      - icu-dev
+      - libjpeg-turbo-dev
+      - libogg-dev
+      - libpng-dev
+      - libsdl3-dev
+      - libtheora-dev
+      - libvorbis-dev
+      - libwebp-dev
+      - libx11-dev
+      - libxcursor-dev
+      - libxext-dev
+      - libxi-dev
+      - libxinerama-dev
+      - libxkbcommon-dev
+      - libxrandr-dev
+      - libxrender-dev
+      - pcre2-dev
+      - pulseaudio-dev
+      - py${{vars.python-version}}-zstandard
+      - scons
+      - wayland-dev
+      - wslay-dev
+      - zlib-dev
+      - zstd-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/godotengine/godot
+      tag: ${{package.version}}-stable
+      expected-commit: 6b1d9928daae3867beddb1110a99468b4b09cf34
+
+  # The aarch64 baseline turns the AES extension on, and GCC then rejects a
+  # function in the sse2neon header of the bundled embree. The patch is
+  # sse2neon's own fix, from its 1.7.0 release.
+  - uses: patch
+    with:
+      patches: embree-sse2neon-aes.patch
+
+  - name: Build the editor and the Linux export templates
+    runs: |
+      # Shown in `godot --version`, in place of the default "custom_build".
+      export BUILD_NAME=chainguard
+
+      # production=yes is upstream's release configuration (LTO, no debug
+      # symbols). use_static_cpp=no links the system libstdc++ instead of a
+      # static copy, which is the default.
+      #
+      # use_sowrap=no links the X11, Wayland, xkbcommon, audio, D-Bus and
+      # fontconfig libraries, so that they become package dependencies,
+      # instead of loading them with dlopen() through upstream's wrappers.
+      #
+      # accesskit needs a prebuilt SDK, and libdecor and speech-dispatcher
+      # have no APK. The editor's update check is off because updates come
+      # from the package. The udev option only configures the built-in SDL;
+      # the system SDL loads udev by itself.
+      #
+      # Each builtin_*=no option replaces a copy under thirdparty/ with the
+      # APK. The libraries that stay built in have no APK (clipper2, embree,
+      # mbedtls, miniupnpc, msdfgen, openxr, recastnavigation, rvo2, xatlas)
+      # or carry Godot-specific changes (enet, minizip).
+      #
+      # Godot loads GDExtension libraries with RTLD_DEEPBIND. On x86_64 a
+      # position-independent executable copies some of libstdc++'s data,
+      # such as std::cout, into itself. A library loaded with RTLD_DEEPBIND
+      # then finds libstdc++'s own, unused copy and crashes. Upstream's
+      # builds avoid this with a static libstdc++. This option makes the
+      # executable use libstdc++'s data in place, as aarch64 does by default.
+      case "${{build.arch}}" in
+        x86_64) ccflags=-mno-direct-extern-access ;;
+        *) ccflags= ;;
+      esac
+
+      for target in editor template_release template_debug; do
+        scons -j"$(nproc)" \
+          platform=linuxbsd \
+          target="$target" \
+          production=yes \
+          progress=no \
+          use_static_cpp=no \
+          use_sowrap=no \
+          accesskit=no \
+          libdecor=no \
+          speechd=no \
+          udev=no \
+          engine_update_check=no \
+          builtin_brotli=no \
+          builtin_certs=no \
+          builtin_freetype=no \
+          builtin_glslang=no \
+          builtin_graphite=no \
+          builtin_harfbuzz=no \
+          builtin_icu4c=no \
+          builtin_libjpeg_turbo=no \
+          builtin_libogg=no \
+          builtin_libpng=no \
+          builtin_libtheora=no \
+          builtin_libvorbis=no \
+          builtin_libwebp=no \
+          builtin_pcre2=no \
+          builtin_sdl=no \
+          builtin_wslay=no \
+          builtin_zlib=no \
+          builtin_zstd=no \
+          ccflags="$ccflags"
+      done
+
+  - name: Dump the GDExtension interface and API
+    runs: |
+      # The editor describes its own GDExtension interface and API. It writes
+      # the files to the current directory, and its data directories under
+      # HOME.
+      editor=$(echo "$PWD"/bin/godot.linuxbsd.editor.*)
+      mkdir gdextension
+      cd gdextension
+      HOME="$(mktemp -d)" "$editor" --headless \
+        --dump-gdextension-interface \
+        --dump-gdextension-interface-json \
+        --dump-extension-api
+
+  - name: Install the editor and the export templates
+    runs: |
+      # SCons names its output godot.linuxbsd.<target>.<arch>. The editor
+      # looks for the templates as linux_<release|debug>.<arch>, in a
+      # directory named after its version.
+      install -Dm755 bin/godot.linuxbsd.editor.* "${{targets.destdir}}/usr/bin/godot"
+      templates="${{targets.destdir}}/usr/share/godot/export_templates/${{package.version}}.stable"
+      for template in bin/godot.linuxbsd.template_*; do
+        install -Dm755 "$template" "$templates/linux_${template#bin/godot.linuxbsd.template_}"
+      done
+
+      install -Dm644 -t "${{targets.destdir}}/usr/include/godot" \
+        gdextension/gdextension_interface.h gdextension/gdextension_interface.json gdextension/extension_api.json
+
+      install -Dm644 -t "${{targets.destdir}}/usr/share/applications" misc/dist/linux/org.godotengine.Godot.desktop
+      install -Dm644 -t "${{targets.destdir}}/usr/share/metainfo" misc/dist/linux/org.godotengine.Godot.appdata.xml
+      install -Dm644 -t "${{targets.destdir}}/usr/share/mime/packages" misc/dist/linux/org.godotengine.Godot.xml
+      install -Dm644 misc/logo/icon.svg "${{targets.destdir}}/usr/share/icons/hicolor/scalable/apps/godot.svg"
+
+      install -Dm644 -t "${{targets.destdir}}/usr/share/licenses/${{package.name}}" LICENSE.txt COPYRIGHT.txt
+      install -Dm644 misc/logo/LICENSE.txt "${{targets.destdir}}/usr/share/licenses/${{package.name}}/LOGO_LICENSE.txt"
+
+      install -Dm644 -t "${{targets.destdir}}/usr/share/man/man6" misc/dist/linux/godot.6
+      install -Dm644 -t "${{targets.destdir}}/usr/share/doc/${{package.name}}" README.md CHANGELOG.md
+      install -Dm644 -t "${{targets.destdir}}/usr/share/doc/${{package.name}}/classes" \
+        doc/classes/*.xml modules/*/doc_classes/*.xml platform/*/doc_classes/*.xml
+
+  - uses: strip
+
+subpackages:
+  # The editor looks for export templates only in its data directory,
+  # $XDG_DATA_HOME/godot/export_templates/<version> (under ~/.local/share by
+  # default), and never in a system directory. To use these, link
+  # /usr/share/godot/export_templates/<version> there, as the test below
+  # does, or set the custom template paths in the export preset.
+  - name: ${{package.name}}-export-templates-linux
+    description: Godot Engine export templates for Linux, to link into the editor's export_templates data directory
+    dependencies:
+      provides:
+        - godot-export-templates-linux=${{package.full-version}}
+      runtime:
+        # The build embeds no CA bundle (builtin_certs=no); TLS reads this one.
+        - ca-certificates-bundle
+        # Loaded with dlopen(): the OpenGL and Vulkan loaders by glad and
+        # volk, and udev by SDL, which finds game controllers through it.
+        - so:libEGL.so.1
+        - so:libGL.so.1
+        - so:libGLESv2.so.2
+        - so:libudev.so.1
+        - so:libvulkan.so.1
+    pipeline:
+      - runs: |
+          mkdir -p "${{targets.contextdir}}/usr/share"
+          mv "${{targets.destdir}}/usr/share/godot" "${{targets.contextdir}}/usr/share/"
+          install -Dm644 -t "${{targets.contextdir}}/usr/share/licenses/${{subpkg.name}}" LICENSE.txt COPYRIGHT.txt
+          install -Dm644 misc/logo/LICENSE.txt "${{targets.contextdir}}/usr/share/licenses/${{subpkg.name}}/LOGO_LICENSE.txt"
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}
+      pipeline:
+        - uses: test/tw/ldd-check
+        - name: Export a project with the installed templates and run it
+          runs: |
+            templates=/usr/share/godot/export_templates/${{package.version}}.stable
+            release=$(echo "$templates"/linux_release.*)
+            arch="${release##*.}"
+
+            # Put the templates where the editor looks for them.
+            mkdir -p "$HOME/.local/share/godot/export_templates"
+            ln -s "$templates" "$HOME/.local/share/godot/export_templates/"
+
+            mkdir -p /tmp/project /tmp/export
+            cd /tmp/project
+            cat > project.godot <<'EOF'
+            config_version=5
+
+            [application]
+
+            config/name="Export test"
+            run/main_scene="res://main.tscn"
+            EOF
+            cat > main.tscn <<'EOF'
+            [gd_scene load_steps=2 format=3]
+
+            [ext_resource type="Script" path="res://main.gd" id="1"]
+
+            [node name="Main" type="Node"]
+            script = ExtResource("1")
+            EOF
+            cat > main.gd <<'EOF'
+            extends Node
+
+            func _ready():
+                print("exported debug=%s sum=%d" % [OS.is_debug_build(), 6 * 7])
+                get_tree().quit()
+            EOF
+            cat > export_presets.cfg <<EOF
+            [preset.0]
+
+            name="Linux"
+            platform="Linux"
+            runnable=true
+            export_filter="all_resources"
+            include_filter=""
+            exclude_filter=""
+            export_path=""
+
+            [preset.0.options]
+
+            binary_format/embed_pck=true
+            binary_format/architecture="$arch"
+            EOF
+
+            godot --headless --path /tmp/project --export-release Linux "/tmp/export/release.$arch"
+            godot --headless --path /tmp/project --export-debug Linux "/tmp/export/debug.$arch"
+
+            # The release template is not a debug build; the debug template is.
+            # --verbose: only then do they report that the game controller
+            # driver, which runs on the system SDL, started.
+            timeout 120 "/tmp/export/release.$arch" --headless --verbose > /tmp/export/release.log
+            cat /tmp/export/release.log
+            grep -Fx "exported debug=false sum=42" /tmp/export/release.log
+            grep -Fx "SDL: Init OK!" /tmp/export/release.log
+            timeout 120 "/tmp/export/debug.$arch" --headless --verbose > /tmp/export/debug.log
+            cat /tmp/export/debug.log
+            grep -Fx "exported debug=true sum=42" /tmp/export/debug.log
+            grep -Fx "SDL: Init OK!" /tmp/export/debug.log
+
+  # /usr/include/godot is what godot-cpp takes as gdextension_dir.
+  - name: ${{package.name}}-dev
+    description: Godot Engine GDExtension interface header and API descriptions
+    dependencies:
+      provides:
+        - godot-dev=${{package.full-version}}
+    pipeline:
+      - uses: split/dev
+    test:
+      environment:
+        contents:
+          packages:
+            - ${{package.name}}
+            - build-base
+      pipeline:
+        - uses: test/tw/devpackage
+        - name: The files match what the installed editor dumps
+          runs: |
+            mkdir -p /tmp/dump
+            cd /tmp/dump
+            godot --headless --dump-gdextension-interface --dump-gdextension-interface-json --dump-extension-api
+            for file in gdextension_interface.h gdextension_interface.json extension_api.json; do
+              cmp "$file" "/usr/include/godot/$file"
+            done
+        - name: Build a GDExtension against the header and load it
+          runs: |
+            mkdir -p /tmp/extension
+            cd /tmp/extension
+            cat > probe.cpp <<'EOF'
+            #include <godot/gdextension_interface.h>
+
+            #include <iostream>
+
+            static void noop(void *, GDExtensionInitializationLevel) {}
+
+            extern "C" GDExtensionBool probe_init(GDExtensionInterfaceGetProcAddress p_get_proc_address, GDExtensionClassLibraryPtr, GDExtensionInitialization *r_initialization) {
+                GDExtensionGodotVersion2 version;
+                ((GDExtensionInterfaceGetGodotVersion2)p_get_proc_address("get_godot_version2"))(&version);
+                // std::cout, because Godot loads the library with RTLD_DEEPBIND
+                // (see the build step).
+                std::cout << "extension loaded by Godot " << version.major << std::endl;
+
+                r_initialization->minimum_initialization_level = GDEXTENSION_INITIALIZATION_CORE;
+                r_initialization->userdata = nullptr;
+                r_initialization->initialize = noop;
+                r_initialization->deinitialize = noop;
+                return 1;
+            }
+            EOF
+            g++ -shared -fPIC -o libprobe.so probe.cpp
+            cat > probe.gdextension <<'EOF'
+            [configuration]
+
+            entry_symbol = "probe_init"
+            compatibility_minimum = "4.1"
+
+            [libraries]
+
+            linux = "res://libprobe.so"
+            EOF
+            cat > project.godot <<'EOF'
+            config_version=5
+
+            [application]
+
+            config/name="Extension test"
+            EOF
+
+            # The editor loads the extension while it scans the project.
+            godot --headless --path /tmp/extension --import > extension.log
+            cat extension.log
+            grep -Fx "extension loaded by Godot $(echo "${{package.version}}" | cut -d. -f1)" extension.log
+
+  - name: ${{package.name}}-doc
+    description: Godot Engine man page and class reference
+    dependencies:
+      provides:
+        - godot-doc=${{package.full-version}}
+    pipeline:
+      - uses: split/alldocs
+    test:
+      pipeline:
+        - uses: test/tw/docs
+        - uses: test/tw/xml-syntax-check
+          with:
+            path: usr/share/doc/${{package.name}}/classes
+
+update:
+  enabled: true
+  github:
+    identifier: godotengine/godot
+    strip-suffix: -stable
+    tag-filter-prefix: "4."
+
+test:
+  environment:
+    contents:
+      packages:
+        - brotli
+        - mesa
+        - mesa-glx
+        - xkbcomp
+        - xkeyboard-config
+        - xvfb-run
+  pipeline:
+    - uses: test/tw/ldd-check
+    - name: Run a script that uses the system libraries
+      runs: |
+        mkdir -p /tmp/selftest
+        cd /tmp/selftest
+        head -c 65536 /usr/bin/godot > payload.bin
+        brotli -c payload.bin > payload.bin.br
+
+        cat > selftest.gd <<'EOF'
+        extends SceneTree
+
+        var failures := 0
+
+        func check(what: String, ok: bool) -> void:
+            if ok:
+                print("ok: ", what)
+            else:
+                failures += 1
+                print("FAIL: ", what)
+
+        func _init() -> void:
+            var payload := FileAccess.get_file_as_bytes("payload.bin")
+            check("payload read", payload.size() == 65536)
+
+            # zlib and zstd.
+            for mode in [FileAccess.COMPRESSION_DEFLATE, FileAccess.COMPRESSION_GZIP, FileAccess.COMPRESSION_ZSTD]:
+                var packed := payload.compress(mode)
+                check("compression mode %d" % mode, packed.size() > 0 and packed.decompress(payload.size(), mode) == payload)
+
+            # brotli; Godot only decompresses it.
+            var brotli := FileAccess.get_file_as_bytes("payload.bin.br")
+            check("brotli", brotli.decompress_dynamic(-1, FileAccess.COMPRESSION_BROTLI) == payload)
+
+            # pcre2.
+            var regex := RegEx.new()
+            regex.compile("(?<major>\\d+)\\.(?<minor>\\d+)")
+            var found := regex.search("engine 12.34 stable")
+            check("regex", found != null and found.get_string("major") == "12" and found.get_string("minor") == "34")
+
+            # libpng, libwebp and libjpeg-turbo.
+            var image := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+            image.fill(Color(1, 0, 0))
+            image.set_pixel(3, 5, Color(0, 0, 1))
+            image.save_png("image.png")
+            image.save_webp("image.webp")
+            image.save_jpg("image.jpg", 1.0)
+            for file in ["image.png", "image.webp"]:
+                var lossless := Image.load_from_file(file)
+                check(file, lossless != null and lossless.get_size() == Vector2i(16, 16) and lossless.get_pixel(3, 5) == Color(0, 0, 1) and lossless.get_pixel(0, 0) == Color(1, 0, 0))
+            var lossy := Image.load_from_file("image.jpg")
+            check("image.jpg", lossy != null and lossy.get_size() == Vector2i(16, 16) and lossy.get_pixel(12, 12).r > 0.8 and lossy.get_pixel(12, 12).b < 0.2)
+
+            # freetype and harfbuzz shape text; ICU finds the word boundaries.
+            var font := ThemeDB.fallback_font
+            check("text shaping", font.get_string_size("Godot Engine").x > font.get_string_size("Godot").x and font.get_string_size("Godot").x > 0)
+            var text_server := TextServerManager.get_primary_interface()
+            check("word breaks", text_server.string_get_word_breaks("Godot Engine") == PackedInt32Array([0, 5, 6, 12]))
+
+            print("selftest failures=%d" % failures)
+            quit(failures)
+        EOF
+
+        # timeout: a script that fails before quit() would idle forever.
+        # --verbose: only then does Godot report that its game controller
+        # driver, which runs on the system SDL, started.
+        timeout 120 godot --headless --verbose --script selftest.gd > selftest.log
+        cat selftest.log
+        grep -Fx "selftest failures=0" selftest.log
+        grep -Fx "SDL: Init OK!" selftest.log
+    - name: Import a project, export its pack and run the pack
+      runs: |
+        mkdir -p /tmp/project
+        cd /tmp/project
+        cat > project.godot <<'EOF'
+        config_version=5
+
+        [application]
+
+        config/name="Pack test"
+        run/main_scene="res://main.tscn"
+        EOF
+        cat > main.tscn <<'EOF'
+        [gd_scene load_steps=3 format=3]
+
+        [ext_resource type="Script" path="res://main.gd" id="1"]
+        [ext_resource type="Texture2D" path="res://icon.svg" id="2"]
+
+        [node name="Main" type="Sprite2D"]
+        texture = ExtResource("2")
+        script = ExtResource("1")
+        EOF
+        cat > main.gd <<'EOF'
+        extends Sprite2D
+
+        func _ready():
+            print("pack texture=%dx%d" % [texture.get_width(), texture.get_height()])
+            get_tree().quit()
+        EOF
+        cat > export_presets.cfg <<'EOF'
+        [preset.0]
+
+        name="Linux"
+        platform="Linux"
+        runnable=true
+        export_filter="all_resources"
+        include_filter=""
+        exclude_filter=""
+        export_path=""
+
+        [preset.0.options]
+
+        binary_format/embed_pck=false
+        EOF
+        cat > icon.svg <<'EOF'
+        <svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"><rect width="48" height="32" fill="#478cbf"/></svg>
+        EOF
+
+        godot --headless --path /tmp/project --export-pack Linux /tmp/project.pck
+        timeout 120 godot --headless --main-pack /tmp/project.pck > /tmp/project.log
+        cat /tmp/project.log
+        grep -Fx "pack texture=48x32" /tmp/project.log
+    - name: Render a frame with the OpenGL and Vulkan renderers
+      runs: |
+        mkdir -p /tmp/render
+        cd /tmp/render
+        cat > project.godot <<'EOF'
+        config_version=5
+
+        [application]
+
+        config/name="Render test"
+        run/main_scene="res://main.tscn"
+        EOF
+        cat > main.tscn <<'EOF'
+        [gd_scene load_steps=2 format=3]
+
+        [ext_resource type="Script" path="res://main.gd" id="1"]
+
+        [node name="Main" type="ColorRect"]
+        anchors_preset = 15
+        anchor_right = 1.0
+        anchor_bottom = 1.0
+        color = Color(1, 0, 0, 1)
+        script = ExtResource("1")
+        EOF
+        cat > main.gd <<'EOF'
+        extends ColorRect
+
+        var frames := 0
+
+        func _process(_delta):
+            frames += 1
+            if frames == 10:
+                var image := get_viewport().get_texture().get_image()
+                var pixel := image.get_pixel(image.get_width() / 2, image.get_height() / 2)
+                print("rendered driver=%s pixel=%s" % [RenderingServer.get_current_rendering_driver_name(), pixel.to_html(false)])
+                get_tree().quit()
+        EOF
+
+        # Xvfb is the display; Mesa renders in software (llvmpipe, lavapipe).
+        # A Vulkan failure falls back to OpenGL, which the driver name shows.
+        for driver in opengl3 vulkan; do
+          timeout 300 xvfb-run -a godot --audio-driver Dummy --path /tmp/render --rendering-driver "$driver" > render.log
+          cat render.log
+          grep -Fx "rendered driver=$driver pixel=ff0000" render.log
+        done

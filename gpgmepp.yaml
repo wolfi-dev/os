@@ -1,0 +1,136 @@
+package:
+  name: gpgmepp
+  version: "2.2.0"
+  epoch: 0
+  description: C++ bindings for GPGME, the GnuPG Made Easy library
+  copyright:
+    - license: LGPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-2-Clause AND MIT
+
+vars:
+  glibc-version: "2.44"
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - glibc-${{vars.glibc-version}}-dev
+      - gpgme-dev
+      - libgpg-error-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/gpg/gpgmepp
+      tag: gpgmepp-${{package.version}}
+      expected-commit: 1b3da8425856c558fe31d6d85aa99e1f9ec5bc9f
+
+  - uses: cmake/configure
+
+  - uses: cmake/build
+
+  - uses: cmake/install
+
+  - uses: upstream-tests/ctest
+
+  - uses: strip
+
+subpackages:
+  - name: ${{package.name}}-dev
+    description: Development files for gpgmepp
+    pipeline:
+      - uses: split/dev
+    dependencies:
+      runtime:
+        - ${{package.name}}
+        - gpgme-dev
+        - libgpg-error-dev
+    test:
+      pipeline:
+        - uses: test/tw/devpackage
+        - uses: test/pkgconf
+        - uses: test/tw/ldd-check
+        - name: pkg-config reports the release version
+          runs: |
+            # gpgmepp.pc takes its version from `git describe`. A build that
+            # cannot see the release tag writes "<version>-unknown" instead.
+            pkg-config --modversion gpgmepp | grep -Fx "${{package.version}}"
+
+update:
+  enabled: true
+  ignore-regex-patterns:
+    - -base$ # gpgmepp-2-base marks a branch point, not a release
+  github:
+    identifier: gpg/gpgmepp
+    strip-prefix: gpgmepp-
+    tag-filter-prefix: gpgmepp-
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - ${{package.name}}-dev
+        - build-base
+        - pkgconf
+  pipeline:
+    - uses: test/tw/ldd-check
+    - name: Create a key and read it back through the C++ API
+      runs: |
+        tee test.cpp <<'EOF'
+        #include <gpgme++/context.h>
+        #include <gpgme++/global.h>
+        #include <gpgme++/key.h>
+        #include <gpgme++/keygenerationresult.h>
+
+        #include <cstring>
+        #include <iostream>
+        #include <string>
+
+        int main()
+        {
+            GpgME::initializeLibrary();
+
+            const GpgME::Error engine = GpgME::checkEngine(GpgME::OpenPGP);
+            if (engine.isError()) {
+                std::cerr << "FAIL: no OpenPGP engine: " << engine.asStdString() << std::endl;
+                return 1;
+            }
+
+            const auto ctx = GpgME::Context::create(GpgME::OpenPGP);
+            if (!ctx) {
+                std::cerr << "FAIL: no OpenPGP context" << std::endl;
+                return 1;
+            }
+
+            const auto created = ctx->createKey("gpgmepp test <test@example.invalid>", std::string{}, 0,
+                                                GpgME::Context::CreateNoPassword | GpgME::Context::CreateForce);
+            if (created.error().isError() || !created.fingerprint()) {
+                std::cerr << "FAIL: createKey: " << created.error().asStdString() << std::endl;
+                return 1;
+            }
+            std::cout << "created " << created.fingerprint() << std::endl;
+
+            GpgME::Error err;
+            const GpgME::Key key = ctx->key(created.fingerprint(), err, true);
+            if (err.isError() || key.isNull()) {
+                std::cerr << "FAIL: key lookup: " << err.asStdString() << std::endl;
+                return 1;
+            }
+            if (std::strcmp(key.primaryFingerprint(), created.fingerprint()) != 0 || !key.hasSecret()) {
+                std::cerr << "FAIL: read back a different key" << std::endl;
+                return 1;
+            }
+            std::cout << "listed " << key.primaryFingerprint() << std::endl;
+            return 0;
+        }
+        EOF
+
+        g++ $(pkg-config --cflags gpgmepp) test.cpp -o test $(pkg-config --libs gpgmepp)
+
+        # gpgme runs a GnuPG binary for every operation, so this also proves
+        # the engine is installed and reachable.
+        GNUPGHOME="$(mktemp -d)"
+        chmod 700 "$GNUPGHOME"
+        export GNUPGHOME
+        ./test | grep -E '^listed [0-9A-F]{40,64}$'

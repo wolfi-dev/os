@@ -1,7 +1,7 @@
 package:
   name: github-mcp-server
   version: "2.4.1"
-  epoch: 0 # compat subpackage
+  epoch: 1 # embedded MCP App UI
   description: GitHub's official MCP Server
   copyright:
     - license: MIT
@@ -12,10 +12,16 @@ package:
     cpu: "1"
     memory: 1Gi
 
+vars:
+  # ui/package.json declares engines.node ^26.0.0.
+  nodejs-version: "26"
+
 environment:
   contents:
     packages:
       - go-1.27
+      - nodejs-${{vars.nodejs-version}}
+      - npm
 
 pipeline:
   - uses: git-checkout
@@ -23,6 +29,23 @@ pipeline:
       repository: https://github.com/github/github-mcp-server
       expected-commit: f93e28a5369e3519df8a5edbad0cb7e1df10a76b
       tag: v${{package.version}}
+
+  - uses: auth/npm
+
+  # Vite writes the bundled MCP App HTML into pkg/github/ui_dist, which
+  # pkg/github/ui_embed.go embeds with go:embed. Without it the server
+  # skips registering the MCP App UI resources.
+  - name: Build embedded UI
+    runs: |
+      mkdir -p pkg/github/ui_dist
+      cd ui || exit 1
+      # Fail when upstream's engines.node no longer targets vars.nodejs-version.
+      engines=$(node -p "require('./package.json').engines.node")
+      echo "ui/package.json engines.node: ${engines}"
+      [ "${engines}" = "^${{vars.nodejs-version}}.0.0" ]
+      npm ci
+      npm run build
+      test -f ../pkg/github/ui_dist/get-me.html
 
   - uses: go/build
     with:
@@ -105,3 +128,30 @@ test:
             | GITHUB_PERSONAL_ACCESS_TOKEN=dummy github-mcp-server stdio \
             | grep -q "capabilities"
         error_strings: ""
+    - name: Embedded MCP App UI is served
+      runs: |
+        # The server registers the MCP App UI resources only when the build
+        # embedded ui_dist/get-me.html; without it resources/read answers
+        # "Resource not found". stdin stays open until the reply (id 2)
+        # lands, capped at 30 seconds, because the server exits on EOF.
+        out=/tmp/ui-resource.json
+        : > "$out"
+        {
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"melange-test","version":"1.0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://github-mcp-server/get-me"}}'
+          i=0
+          while [ "$i" -lt 30 ]; do
+            case "$(cat "$out")" in
+              *'"id":2'*) break ;;
+            esac
+            sleep 1
+            i=$((i + 1))
+          done
+        } | GITHUB_PERSONAL_ACCESS_TOKEN=dummy github-mcp-server stdio > "$out"
+        cat "$out"
+        # The "Resource not found" error also echoes the URI, so check for
+        # the read result's contents rather than the URI.
+        grep -F '"contents":[' "$out"
+        grep -F '"mimeType":"text/html' "$out"

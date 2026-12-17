@@ -1,8 +1,8 @@
 package:
   name: libreoffice-26.8 # On update, please check if -fdelete-null-pointer-checks is still required
   version: "26.8.4.1"
-  epoch: 0 # openssl: 3.6->4.0 + build against the standalone gpgmepp instead of gpgme 1.x
-  description:
+  epoch: 1 # split into -core and -pyuno; this package installs both
+  description: Meta package that installs LibreOffice (-core) and its Python-UNO bridge (-pyuno)
   # https://www.libreoffice.org/about-us/licenses
   copyright:
     - license: GPL-3.0-only AND LGPL-3.0-only AND MPL-2.0
@@ -11,9 +11,15 @@ package:
     memory: 48Gi
   dependencies:
     runtime:
-      - libnss
+      - ${{package.name}}-core=${{package.full-version}}
+      - ${{package.name}}-pyuno=${{package.full-version}}
     provides:
       - libreoffice=${{package.full-version}}
+  checks:
+    disabled:
+      # All files ship in -core and -pyuno. This package depends on both, so
+      # it installs what it did before the split.
+      - empty
   test-resources:
     cpu: "1"
     memory: 1Gi
@@ -153,6 +159,209 @@ subpackages:
       pipeline:
         - uses: test/tw/emptypackage
 
+  - name: ${{package.name}}-pyuno
+    description: Python-UNO bridge, Python script provider and the Python-written wizards for LibreOffice
+    options:
+      # libpyuno.so and libpythonloaderlo.so link the UNO runtime libraries
+      # (libuno_sal.so.3 and three more). -core keeps those in LibreOffice's
+      # program directory rather than on a system library path, so automatic
+      # dependency generation would emit so:libuno_*.so.3 names that nothing
+      # provides. Declare the closure by hand.
+      no-depends: true
+    dependencies:
+      runtime:
+        # Ships the UNO runtime libraries and libcomphelper.so that the bridge
+        # links, and has to be the build the bridge was compiled with.
+        - ${{package.name}}-core=${{package.full-version}}
+        # The rest is what the scan finds in the three ELF files.
+        - so:libc.so.6
+        - so:libgcc_s.so.1
+        - so:libm.so.6
+        - so:libpython${{vars.python-version}}.so.1.0
+        - so:libstdc++.so.6
+    pipeline:
+      - runs: |
+          src="${{targets.destdir}}/usr/lib/libreoffice"
+          dst="${{targets.contextdir}}/usr/lib/libreoffice"
+          # Everything that needs a Python interpreter: the UNO bridge and its
+          # loader, the Python script provider, and the wizards, macros and
+          # LibreLogo, which are written in Python.
+          for f in \
+            program/access2base.py \
+            program/libpythonloaderlo.so \
+            program/libpyuno.so \
+            program/mailmerge.py \
+            program/msgbox.py \
+            program/officehelper.py \
+            program/pythonloader.py \
+            program/pythonloader.unorc \
+            program/pythonscript.py \
+            program/pyuno.so \
+            program/scriptforge.py \
+            program/scriptforge.pyi \
+            program/services/pyuno.rdb \
+            program/services/scriptproviderforpython.rdb \
+            program/uno.py \
+            program/unohelper.py \
+            program/wizards \
+            share/Scripts/python \
+            share/registry/librelogo.xcd
+          do
+            mkdir -p "$dst/${f%/*}"
+            mv "$src/$f" "$dst/$f"
+          done
+    test:
+      pipeline:
+        - name: Convert a document and run a Python macro through the UNO bridge
+          runs: |
+            program=/usr/lib/libreoffice/program
+            work=$(mktemp -d)
+            profile="-env:UserInstallation=file://$work/profile"
+            printf '%s\n' "dist,vulns,happiness" "wolfi,0,100" > "$work/in.csv"
+
+            # A first start creates the profile and may ask for a restart
+            # (exit 81) instead of staying up.
+            rc=0
+            "$program/soffice.bin" --headless "$profile" --terminate_after_init || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 81 ]; then
+              echo "FAIL: first start of soffice.bin exited $rc"
+              exit 1
+            fi
+
+            "$program/soffice.bin" --headless --norestore "$profile" \
+              "--accept=socket,host=127.0.0.1,port=2002;urp;" &
+            office=$!
+            # Stop the office however the step ends, without changing its result.
+            trap 'kill "$office" 2>/dev/null || true' EXIT
+
+            # uno.py and pyuno.so live in the program directory, and a system
+            # interpreter has to be told where the UNO runtime is.
+            export PYTHONPATH="$program"
+            export URE_BOOTSTRAP="vnd.sun.star.pathname:$program/fundamentalrc"
+            WORK="$work" python${{vars.python-version}} <<'PY'
+            import os
+            import time
+
+            import uno
+            from com.sun.star.beans import PropertyValue
+            from com.sun.star.connection import NoConnectException
+
+
+            def prop(name, value):
+                p = PropertyValue()
+                p.Name = name
+                p.Value = value
+                return p
+
+
+            work = os.environ["WORK"]
+            local = uno.getComponentContext()
+            create = local.ServiceManager.createInstanceWithContext
+            connector = create("com.sun.star.connection.Connector", local)
+
+            # soffice needs a few seconds before it accepts connections.
+            deadline = time.monotonic() + 180
+            while True:
+                try:
+                    connection = connector.connect("socket,host=127.0.0.1,port=2002")
+                    break
+                except NoConnectException:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(1)
+
+            # The bridge is made by hand instead of through UnoUrlResolver, so
+            # that it can be closed before the interpreter exits.
+            bridge = create("com.sun.star.bridge.BridgeFactory", local).createBridge(
+                "", "urp", connection, None)
+            ctx = bridge.getInstance("StarOffice.ComponentContext")
+            smgr = ctx.ServiceManager
+            desktop = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", ctx)
+
+            # The bridge: load a spreadsheet and export it as PDF over UNO.
+            doc = desktop.loadComponentFromURL(
+                uno.systemPathToFileUrl(work + "/in.csv"), "_blank", 0, (prop("Hidden", True),))
+            doc.storeToURL(
+                uno.systemPathToFileUrl(work + "/out.pdf"), (prop("FilterName", "calc_pdf_Export"),))
+            doc.close(True)
+            print("converted in.csv to out.pdf")
+
+            # The script provider: run a Python macro inside the office process.
+            # It writes one line into a new text document.
+            factory = smgr.createInstanceWithContext(
+                "com.sun.star.script.provider.MasterScriptProviderFactory", ctx)
+            script = factory.createScriptProvider("").getScript(
+                "vnd.sun.star.script:HelloWorld.py$HelloWorldPython?language=Python&location=share")
+            script.invoke((), (), ())
+            texts = []
+            components = desktop.Components.createEnumeration()
+            while components.hasMoreElements():
+                component = components.nextElement()
+                if hasattr(component, "Text"):
+                    texts.append(component.Text.String)
+            print("macro wrote:", texts)
+            if "Hello World (in Python)" not in texts:
+                raise SystemExit("FAIL: the Python macro did not run")
+
+            # Close the bridge before the interpreter exits. With the bridge
+            # still open, its reader thread runs while Python tears the UNO
+            # runtime down, and the client can crash on its way out.
+            bridge.dispose()
+            PY
+
+            head -c 5 "$work/out.pdf" | grep -F "%PDF-"
+        # The dependencies of this subpackage are written by hand. This checks
+        # that they cover everything its three ELF files link.
+        - uses: test/tw/ldd-check
+
+  # This subpackage has to come last: it takes everything the subpackages
+  # above have left.
+  - name: ${{package.name}}-core
+    description: LibreOffice without the Python-UNO bridge, for installs that need no Python
+    dependencies:
+      runtime:
+        - libnss
+    pipeline:
+      - runs: |
+          mkdir -p "${{targets.contextdir}}"
+          mv "${{targets.destdir}}"/* "${{targets.contextdir}}"/
+    test:
+      pipeline:
+        - name: convert a csv to pdf
+          runs: |
+            soffice=/usr/lib/libreoffice/program/soffice.bin
+            printf "#%s\n%s\n" "#dist,vulns,happiness" "wolfi,0,100" > my.csv
+            cat my.csv
+            # We do have to run this twice.  The first time creates .config
+            # ~/.config/libreofficedev/ but then does nothing.
+            "$soffice" --convert-to pdf my.csv || echo "'$soffice --convert-to pdf my.csv' exited $? the first time.  that is probably ok"
+            "$soffice" --convert-to pdf my.csv || {
+              echo "FAIL: '$soffice --convert-to pdf my.csv' exited $? the second time."
+              exit 1
+            }
+            [ -f my.pdf ] ||
+              { echo "FAIL: Expected my.pdf file does not exist"; exit 1; }
+        - name: The office runs without Python
+          runs: |
+            # Everything that links libpython ships in ${{package.name}}-pyuno, so
+            # the conversion above ran without the interpreter the bridge needs.
+            if [ -e /usr/lib/libpython${{vars.python-version}}.so.1.0 ]; then
+              echo "FAIL: libpython${{vars.python-version}} is installed with ${{package.name}}-core"
+              exit 1
+            fi
+        # Two files are left out, because neither resolves when checked on
+        # its own:
+        # - libofficebean.so, the JNI part of the OfficeBean, links libjawt.so.
+        #   Only a Java runtime has that library, and Java is optional for
+        #   LibreOffice, so no Java runtime is among the dependencies.
+        # - intl/libfbintl.so, the character-set plugin of the bundled
+        #   Firebird, links libfbclient.so.2. That library is one directory
+        #   up, where the plugin's own RPATH does not reach. Firebird loads
+        #   the plugin after it has loaded that library.
+        - uses: test/tw/ldd-check
+          with:
+            exclude-files: /usr/lib/libreoffice/program/libofficebean.so /usr/lib/libreoffice/program/intl/libfbintl.so
+
 update:
   enabled: true
   ignore-regex-patterns:
@@ -168,6 +377,7 @@ update:
 
 test:
   pipeline:
+    - uses: test/tw/metapackage
     - runs: |
         /usr/lib/libreoffice/program/soffice.bin --help
     - name: convert a csv to pdf
@@ -198,3 +408,11 @@ test:
       with:
         dir: /usr/lib/
         name: libgpgmepp.so.[0-9]*
+    # ${{package.name}} installed the office and the bridge before they were
+    # split into -core and -pyuno, and has to keep doing so.
+    - uses: test/tw/contains-files
+      with:
+        files: |
+          /usr/lib/libreoffice/program/libpyuno.so
+          /usr/lib/libreoffice/program/uno.py
+          /usr/lib/libpython${{vars.python-version}}.so.1.0

@@ -1,7 +1,7 @@
 package:
   name: xorg-server
-  version: "21.1.26"
-  epoch: 2 # no udev or logind support on chainguard-2.28 (ECO-4806)
+  version: "26.1.0"
+  epoch: 0 # no udev or logind support on chainguard-2.28 (ECO-4806)
   description: "X Server"
   copyright:
     - license: SGI-B-2.0
@@ -31,8 +31,6 @@ vars:
 environment:
   contents:
     packages:
-      - autoconf
-      - automake
       - build-base
       - busybox
       - dbus-dev
@@ -44,9 +42,10 @@ environment:
       - libepoxy-dev
       - libfontenc-dev
       - libpciaccess-dev
-      - libtool
       - libx11-dev
+      - libxau-dev
       - libxcvt-dev
+      - libxdmcp-dev
       - libxext-dev
       - libxfixes-dev
       - libxfont-dev
@@ -61,7 +60,6 @@ environment:
       - pixman-dev
       - pkgconf-dev
       - systemd-dev
-      - util-macros-dev
       - xkbcomp
       - xkeyboard-config # xtest_test initialises an XTEST keyboard (XKB keymap compile)
       - xtrans-dev
@@ -72,47 +70,64 @@ pipeline:
     with:
       repository: https://gitlab.freedesktop.org/xorg/xserver
       tag: xorg-server-${{package.version}}
-      expected-commit: 7dbd8d0dd1929c2011009fd1770c8aa470df97fb
+      expected-commit: f57878217f12788daa3845ef7cd6b6676f2d755b
 
   # chainguard-2.28 packages must not link libsystemd or libudev: chainguard's
   # builds of them need glibc 2.44 (ECO-4806). The 2.28 build environment can
   # install chainguard's systemd-dev, so the recipe must turn off udev, logind
   # and socket activation support explicitly on 2.28. The configure step passes
   # opts to the shell unquoted, so the $(...) runs when configure runs.
-  - uses: autoconf/configure
+  # xorg-server 26.1 dropped autotools; it only builds with meson.
+  - uses: meson/configure
     with:
       opts: |
-        --prefix=/usr \
-        --with-default-font-path=/usr/share/fonts/misc \
-        --with-xkb-path=/usr/share/X11/xkb \
-        --enable-xorg \
-        --enable-glamor \
-        --enable-xnest \
-        --enable-xvfb \
-        --enable-xcsecurity \
-        --enable-suid-wrapper \
-        --enable-pciaccess \
-        --enable-config-udev=$([ -d /usr/lib/oldglibc ] && echo no || echo yes) \
-        --disable-config-hal \
-        --enable-systemd-logind=$([ -d /usr/lib/oldglibc ] && echo no || echo yes) \
-        --with-systemd-daemon=$([ -d /usr/lib/oldglibc ] && echo no || echo auto) \
-        --enable-dri \
-        --enable-dri2 \
-        --enable-dri3 \
-        --mandir=/usr/share/man
+        -Ddefault_font_path=/usr/share/fonts/misc \
+        --buildtype=plain \
+        -Dxkb_dir=/usr/share/X11/xkb \
+        -Dxkb_output_dir=/var/lib/xkb \
+        -Dxorg=true \
+        -Dglamor=true \
+        -Dxnest=true \
+        -Dxvfb=true \
+        -Dxcsecurity=true \
+        -Dsuid_wrapper=true \
+        -Dpciaccess=true \
+        -Dudev=$([ -d /usr/lib/oldglibc ] && echo false || echo true) \
+        -Dudev_kms=$([ -d /usr/lib/oldglibc ] && echo false || echo true) \
+        -Dhal=false \
+        -Dsystemd_logind=$([ -d /usr/lib/oldglibc ] && echo false || echo true) \
+        -Dsystemd_notify=$([ -d /usr/lib/oldglibc ] && echo false || echo true) \
+        -Ddri2=true \
+        -Ddri3=true
 
-  - uses: autoconf/make
+  - uses: meson/compile
 
-  - uses: autoconf/make-install
+  - uses: meson/install
 
-  - uses: upstream-tests/make-check
+  - uses: upstream-tests/meson-test
 
-  - name: Remove xkb dir to avoid conflicts w/ xkeyboard-config symlink
-    runs: |
-      # Do it pedantically so we fail if upstream has changed something
-      rm ${{targets.destdir}}/usr/share/X11/xkb/compiled/README.compiled
-      rmdir ${{targets.destdir}}/usr/share/X11/xkb/compiled
-      rmdir ${{targets.destdir}}/usr/share/X11/xkb
+  # /usr/share/X11/xkb is a symlink shipped by xkeyboard-config, so this
+  # package must not ship anything under it; fail if upstream starts
+  # installing something there. -Dxkb_output_dir moves the directory the
+  # server writes compiled keymaps to at runtime out of that tree, to
+  # /var/lib/xkb. Meson does not create it, and without it the server falls
+  # back to $XDG_RUNTIME_DIR or /tmp, so ship it.
+  #
+  # Only Xorg.wrap is setuid-root; the real server in /usr/libexec stays 0755,
+  # as upstream installs it. 21.1 also shipped /usr/libexec/Xorg setuid-root
+  # only because autotools' --enable-install-setuid defaulted to yes; a
+  # setuid server lets any user bypass the wrapper's Xwrapper.config checks,
+  # so that mode is not restored. Meson installs Xorg.wrap 4555, which the
+  # strip step, running as the unprivileged build user, cannot rewrite, so
+  # give it the owner write bit 21.1 shipped (4755).
+  - runs: |
+      if [ -e "${{targets.destdir}}"/usr/share/X11/xkb ]; then
+        echo "unexpected files under /usr/share/X11/xkb conflict with xkeyboard-config:"
+        find "${{targets.destdir}}"/usr/share/X11/xkb
+        exit 1
+      fi
+      install -d -m755 "${{targets.destdir}}"/var/lib/xkb
+      chmod 4755 "${{targets.destdir}}"/usr/libexec/Xorg.wrap
 
   - uses: strip
 
@@ -288,6 +303,12 @@ test:
         - binutils
   pipeline:
     - uses: test/tw/ldd-check
+    - name: Only the wrapper is setuid-root
+      runs: |
+        wrap=$(stat -c '%a %u' /usr/libexec/Xorg.wrap)
+        server=$(stat -c '%a %u' /usr/libexec/Xorg)
+        [ "$wrap" = "4755 0" ] || { echo "Xorg.wrap is '$wrap', want '4755 0'"; exit 1; }
+        [ "$server" = "755 0" ] || { echo "Xorg is '$server', want '755 0'"; exit 1; }
     - name: Check that the chainguard-2.28 build links no libsystemd or libudev
       runs: |
         # chainguard-2.28 packages must not link libsystemd or libudev:

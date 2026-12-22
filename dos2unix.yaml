@@ -1,0 +1,173 @@
+package:
+  name: dos2unix
+  version: "7.5.7"
+  epoch: 0
+  description: Convert text files between DOS, Mac and Unix line-ending formats
+  copyright:
+    - license: BSD-2-Clause
+  resources:
+    cpu: "2"
+    memory: 2Gi
+  test-resources:
+    cpu: "1"
+    memory: 1Gi
+
+vars:
+  glibc-version: "2.44"
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - gettext
+      - glibc-${{vars.glibc-version}}-dev
+      # upstream-tests: the suite runs through prove (perl, perl-utils), and
+      # utf16.t runs only when `locale -a` (posix-libc-utils-bin) lists C.UTF-8
+      # (glibc-locale-posix).
+      - glibc-locale-posix
+      - perl
+      - perl-utils
+      - posix-libc-utils-bin
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://git.code.sf.net/p/dos2unix/dos2unix
+      tag: dos2unix-${{package.version}}
+      expected-commit: 5a6f3306165567e9828d694d73705ad86366cc61
+
+  # Translated man pages need po4a, which stereo does not package, so emptying
+  # MANPODFILES and MANPOTFILE skips only those; the English man page, docs and
+  # message catalogs still build.
+  - working-directory: dos2unix
+    runs: |
+      make -j"$(nproc)" prefix=/usr MANPODFILES= MANPOTFILE=
+      make install prefix=/usr MANPODFILES= MANPOTFILE= DESTDIR="${{targets.destdir}}"
+      install -Dm644 COPYING.txt -t "${{targets.destdir}}/usr/share/licenses/${{package.name}}"
+
+  - uses: upstream-tests/make-check
+    with:
+      args: MANPODFILES= MANPOTFILE=
+      dir: dos2unix
+
+  - uses: strip
+
+subpackages:
+  - name: ${{package.name}}-doc
+    description: Documentation for dos2unix
+    pipeline:
+      - uses: split/alldocs
+    test:
+      pipeline:
+        - uses: test/tw/docs
+
+update:
+  enabled: true
+  git:
+    strip-prefix: dos2unix-
+    tag-filter-prefix: dos2unix-
+
+test:
+  environment:
+    contents:
+      packages:
+        # glibc ignores LANGUAGE under C and C.UTF-8, so the translation test needs a real fr_FR locale.
+        - glibc-locale-fr
+  pipeline:
+    - uses: test/tw/ldd-check
+    - uses: test/tw/ver-check
+      with:
+        bins: |
+          dos2unix
+          unix2dos
+          mac2unix
+          unix2mac
+        version-flag: --version
+    - uses: test/tw/help-check
+      with:
+        bins: |
+          dos2unix
+          unix2dos
+        help-flag: --help
+        expect-contains: Usage
+    - uses: xcover/profile
+      with:
+        executable-path: /usr/bin/dos2unix
+    - name: Convert DOS and Mac line endings to Unix in place
+      working-directory: /home/build/to-unix
+      runs: |
+        printf 'line1\r\nline2\r\n' > dos.txt
+        printf 'line1\rline2\r' > mac.txt
+        printf 'line1\nline2\n' > expected.txt
+        dos2unix dos.txt
+        cmp dos.txt expected.txt
+        mac2unix mac.txt
+        cmp mac.txt expected.txt
+    - name: Convert Unix line endings to DOS and Mac in place
+      working-directory: /home/build/to-dos
+      runs: |
+        printf 'line1\nline2\n' > a.txt
+        printf 'line1\nline2\n' > b.txt
+        printf 'line1\r\nline2\r\n' > expected-dos.txt
+        printf 'line1\rline2\r' > expected-mac.txt
+        unix2dos a.txt
+        cmp a.txt expected-dos.txt
+        unix2mac b.txt
+        cmp b.txt expected-mac.txt
+    - name: New-file mode leaves the input untouched
+      working-directory: /home/build/newfile
+      runs: |
+        printf 'a\r\nb\r\n' > in.txt
+        cp in.txt orig.txt
+        dos2unix -n in.txt out.txt
+        cmp in.txt orig.txt
+        printf 'a\nb\n' > expected.txt
+        cmp out.txt expected.txt
+    - name: Filter mode converts stdin to stdout
+      runs: |
+        out=$(printf 'x\r\ny\r\n' | dos2unix | od -An -c | tr -d ' \n')
+        [ "$out" = 'x\ny\n' ]
+        out=$(printf 'x\ny\n' | unix2dos | od -An -c | tr -d ' \n')
+        [ "$out" = 'x\r\ny\r\n' ]
+    - name: Info mode counts line breaks per type
+      working-directory: /home/build/info
+      runs: |
+        printf 'a\r\nb\r\nc\n' > mixed.txt
+        # -i prints DOS, Unix and Mac line-break counts, then BOM and type.
+        [ "$(dos2unix -i mixed.txt | awk '{print $1, $2, $3, $5}')" = '2 1 0 text' ]
+    - name: Binary files are skipped unless forced
+      working-directory: /home/build/binary
+      runs: |
+        printf 'a\000b\r\n' > bin.dat
+        cp bin.dat orig.dat
+        dos2unix bin.dat 2>err.txt
+        grep -F 'Skipping binary file' err.txt
+        cmp bin.dat orig.dat
+        dos2unix -f bin.dat
+        printf 'a\000b\n' > expected.dat
+        cmp bin.dat expected.dat
+    - name: In-place conversion keeps the file mode
+      working-directory: /home/build/perm
+      runs: |
+        printf 'a\r\nb\r\n' > perm.txt
+        chmod 640 perm.txt
+        dos2unix perm.txt
+        [ "$(stat -c %a perm.txt)" = 640 ]
+    - name: UTF-16LE input with a BOM is converted to Unix text
+      working-directory: /home/build/utf16
+      runs: |
+        # FF FE is the UTF-16LE BOM, followed by "a\r\n" in UTF-16LE.
+        printf '\377\376a\000\r\000\n\000' > u16.txt
+        dos2unix u16.txt
+        printf 'a\n' > expected.txt
+        cmp u16.txt expected.txt
+    - name: Translated messages load from the installed catalogs
+      working-directory: /home/build/nls
+      runs: |
+        printf 'a\r\n' > f.txt
+        LC_ALL=fr_FR.UTF-8 dos2unix f.txt 2>&1 | grep -F 'conversion du fichier f.txt au format Unix'
+    - uses: xcover/stop
+    - uses: xcover/ensure
+      with:
+        min-coverage: 53 # xcover: baselined from CI at 55.072463768115945 %

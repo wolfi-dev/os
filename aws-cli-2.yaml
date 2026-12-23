@@ -3,7 +3,7 @@
 package:
   name: aws-cli-2
   version: "2.44.7"
-  epoch: 0 # DELI-5147: use system py3.14-awscrt
+  epoch: 1 # CVE-2026-144963: docutils 0.23
   description: "Universal Command Line Interface for Amazon Web Services (v2)"
   copyright:
     - license: Apache-2.0
@@ -64,6 +64,19 @@ pipeline:
       # the top-level cap is safe.
       sed -i 's/"urllib3>=1\.25\.4,<=2\.6\.3"/"urllib3>=1.25.4,<3"/' pyproject.toml
 
+  - name: Raise upstream docutils cap for CVE remediation
+    runs: |
+      # Upstream caps docutils <0.20 (still true on the v2 branch). Every
+      # release below 0.23.1 has:
+      # - GHSA-c3cf-rq9c-2hg9 / CVE-2026-144963 (TeX injection, LaTeX writer)
+      # - CVE-2026-144966
+      # awscli uses docutils only to render its bundled .rst help through the
+      # manpage, html4css1 and its own TextWriter writers, never the LaTeX
+      # writer. Those pages render with full content on 0.23; the man output
+      # changes only cosmetically (heading case, inline link targets).
+      sed -i 's/"docutils>=0\.10,<0\.20"/"docutils>=0.23.1,<0.24"/' pyproject.toml
+      grep -F '"docutils>=0.23.1,<0.24"' pyproject.toml
+
   - name: Accept the system awscrt
     runs: |
       # Upstream pins awscrt exactly; the system py3.14-awscrt may be newer.
@@ -115,6 +128,41 @@ test:
     - uses: test/tw/pip-check
       with:
         python: ${{vars.venv-home}}/bin/python
+    - name: Help pages render through docutils >= 0.23.1
+      runs: |
+        AWS_EC2_METADATA_DISABLED=true ${{vars.venv-home}}/bin/python <<'EOF'
+        import docutils
+        from docutils.core import publish_string
+        from docutils.writers import html4css1, manpage
+        from awscli import help as awshelp
+        from awscli.bcdoc.textwriter import TextWriter
+        from awscli.clidriver import create_clidriver
+
+        # CVE-2026-144963 is fixed in 0.23.1; the raised cap must have applied.
+        ver = tuple(int(p) for p in docutils.__version__.split(".")[:3])
+        assert ver >= (0, 23, 1), docutils.__version__
+
+        # Capture the reST `aws s3 cp help` generates instead of paging it.
+        pages = {}
+        class Capture(awshelp.PosixHelpRenderer):
+            def render(self, contents):
+                pages["rst"] = contents
+        awshelp.get_renderer = lambda *a, **k: Capture()
+        create_clidriver().main(["s3", "cp", "help"])
+        rst = pages["rst"]
+        assert b"--recursive" in rst, rst[:200]
+
+        # The three writers awscli renders help with (help.py).
+        overrides = {"line_length_limit": 50_000, "report_level": 3}
+        for name, writer in (("manpage", manpage.Writer()),
+                             ("html4css1", html4css1.Writer()),
+                             ("TextWriter", TextWriter())):
+            out = publish_string(rst, writer=writer, settings_overrides=overrides)
+            print(name, len(out))
+            # roff escapes hyphens (\-\-recursive), so match the bare word.
+            assert b"recursive" in out, name
+            assert b"System Message" not in out, name
+        EOF
     - name: awscrt is the system build on the system libcrypto
       runs: |
         so=$(${{vars.venv-home}}/bin/python -c 'import _awscrt; print(_awscrt.__file__)')

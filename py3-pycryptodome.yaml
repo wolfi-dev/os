@@ -1,7 +1,7 @@
 package:
   name: py3-pycryptodome
   version: "4.8.0"
-  epoch: 0 # upstream-tests/pytest
+  epoch: 1 # expose supported PQC algorithms (ML-KEM, ML-DSA and SLH-DSA)
   description: Cryptographic library for Python
   copyright:
     - license: BSD-3-Clause
@@ -46,6 +46,10 @@ subpackages:
       provider-priority: ${{range.value}}
       provides:
         - py3-${{vars.pypi-package}}
+      runtime:
+        - PQC-MLDSA
+        - PQC-MLKEM
+        - PQC-SLHDSA
     pipeline:
       - uses: py/pip-build-install
         with:
@@ -62,6 +66,66 @@ subpackages:
             python: python${{range.key}}
             imports: |
               import ${{vars.import}}
+        - name: ML-KEM, ML-DSA and SLH-DSA work with the shipped pycryptodome
+          runs: |
+            # One round trip for every ML-KEM, ML-DSA and SLH-DSA parameter
+            # set, and a wrong key or another message that must be rejected.
+            cat > pqc.py <<'EOF'
+            from Crypto.Protocol import HPKE
+            from Crypto.PublicKey import MLDSA, MLKEM, SLHDSA
+            from Crypto.Signature import mldsa, slhdsa
+
+            MESSAGE = b"post-quantum round trip"
+
+
+            def rejects(verify, *args):
+                try:
+                    verify(*args)
+                except ValueError:
+                    return True
+                return False
+
+
+            # ML-KEM (FIPS 203). HPKE is the public interface to encapsulation: the
+            # sender encapsulates to the public key, the receiver decapsulates sender.enc.
+            for param_set in MLKEM.ParamSet:
+                key = MLKEM.generate(param_set=param_set)
+                sender = HPKE.new(receiver_key=key.public_key(), aead_id=HPKE.AEAD.AES256_GCM)
+                sealed = sender.seal(MESSAGE)
+                receiver = HPKE.new(receiver_key=key, aead_id=HPKE.AEAD.AES256_GCM, enc=sender.enc)
+                assert receiver.unseal(sealed) == MESSAGE, param_set.value
+                # Another private key decapsulates to another secret, so it cannot unseal.
+                stranger = HPKE.new(
+                    receiver_key=MLKEM.generate(param_set=param_set),
+                    aead_id=HPKE.AEAD.AES256_GCM,
+                    enc=sender.enc,
+                )
+                assert rejects(stranger.unseal, sealed), param_set.value
+                print("ok", param_set.value)
+
+            # ML-DSA (FIPS 204)
+            for param_set in MLDSA.ParamSet:
+                key = MLDSA.generate(param_set=param_set)
+                signature = mldsa.new(key).sign(MESSAGE)
+                verifier = mldsa.new(key.public_key())
+                verifier.verify(MESSAGE, signature)
+                assert rejects(verifier.verify, MESSAGE + b"!", signature), param_set.value
+                print("ok", param_set.value)
+
+            # SLH-DSA (FIPS 205): its twelve parameter sets. The module also has the
+            # "-24" sets of the SP 800-230 draft, which take minutes to generate a key.
+            fips205 = [p for p in SLHDSA.ParamSet if not p.value.endswith("-24")]
+            assert len(fips205) == 12, [p.value for p in fips205]
+            for param_set in fips205:
+                key = SLHDSA.generate(param_set=param_set)
+                signature = slhdsa.new(key).sign(MESSAGE)
+                verifier = slhdsa.new(key.public_key())
+                verifier.verify(MESSAGE, signature)
+                assert rejects(verifier.verify, MESSAGE + b"!", signature), param_set.value
+                print("ok", param_set.value)
+            EOF
+
+            python${{range.key}} pqc.py
 
   - name: py3-supported-${{vars.pypi-package}}
     description: meta package providing ${{vars.pypi-package}} for supported python versions.

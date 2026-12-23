@@ -1,7 +1,7 @@
 package:
   name: botan
   version: "3.14.1"
-  epoch: 2 # shared library naming: split libbotan-3-${{vars.soversion}}
+  epoch: 3 # expose supported PQC algorithms (ML-KEM, ML-DSA and SLH-DSA)
   description: "Cryptography Toolkit"
   copyright:
     - license: BSD-2-Clause
@@ -69,12 +69,76 @@ pipeline:
 subpackages:
   - name: libbotan-3-${{vars.soversion}}
     description: "botan shared library"
+    dependencies:
+      runtime:
+        - PQC-MLDSA
+        - PQC-MLKEM
+        - PQC-SLHDSA
     pipeline:
       - uses: split/lib
     test:
+      environment:
+        contents:
+          packages:
+            # The Python binding that the main package ships loads this library.
+            - botan
       pipeline:
         - uses: test/tw/ldd-check
         - uses: test/tw/soversion-check
+        - name: ML-KEM, ML-DSA and SLH-DSA work with the shipped Botan
+          runs: |
+            # One round trip for every ML-KEM, ML-DSA and SLH-DSA parameter
+            # set, and a wrong key or another message that must be rejected.
+            cat > pqc.py <<'EOF'
+            import botan3
+
+            MESSAGE = b"post-quantum round trip"
+            rng = botan3.RandomNumberGenerator()
+
+            # ML-KEM (FIPS 203). "Raw" returns the 32-byte shared secret without a KDF.
+            for mode in ("ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"):
+                key = botan3.PrivateKey.create("ML-KEM", mode, rng)
+                sent, encapsulated = botan3.KemEncrypt(key.get_public_key(), "Raw").create_shared_key(rng, b"", 32)
+                assert botan3.KemDecrypt(key, "Raw").decrypt_shared_key(b"", 32, encapsulated) == sent, mode
+                # Another private key must not recover the sender's secret.
+                stranger = botan3.PrivateKey.create("ML-KEM", mode, rng)
+                assert botan3.KemDecrypt(stranger, "Raw").decrypt_shared_key(b"", 32, encapsulated) != sent, mode
+                print("ok", mode)
+
+            # ML-DSA (FIPS 204) and SLH-DSA (FIPS 205)
+            SIGNATURES = {
+                "ML-DSA": ["ML-DSA-4x4", "ML-DSA-6x5", "ML-DSA-8x7"],
+                "SLH-DSA": [
+                    "SLH-DSA-%s-%s%s" % (hash_name, bits, variant)
+                    for hash_name in ("SHA2", "SHAKE")
+                    for bits in (128, 192, 256)
+                    for variant in ("s", "f")
+                ],
+            }
+            for algo, modes in SIGNATURES.items():
+                for mode in modes:
+                    key = botan3.PrivateKey.create(algo, mode, rng)
+                    signer = botan3.PKSign(key, "")
+                    signer.update(MESSAGE)
+                    signature = signer.finish(rng)
+                    verifier = botan3.PKVerify(key.get_public_key(), "")
+                    verifier.update(MESSAGE)
+                    assert verifier.check_signature(signature), mode
+                    verifier.update(MESSAGE + b"!")
+                    assert not verifier.check_signature(signature), mode
+                    print("ok", mode)
+            EOF
+
+            # botan installs the binding for the interpreter it was built
+            # with, so take the interpreter's name from the install path:
+            # /usr/lib/python3.X/site-packages/botan3.py -> python3.X
+            binding=$(find /usr/lib -maxdepth 3 -path '*/site-packages/botan3.py' | head -n 1)
+            if [ -z "$binding" ]; then
+              echo "ERROR: the botan package has no botan3.py under /usr/lib"
+              exit 1
+            fi
+            python=$(basename "$(dirname "$(dirname "$binding")")")
+            "$python" pqc.py
 
   - name: botan-dev
     dependencies:

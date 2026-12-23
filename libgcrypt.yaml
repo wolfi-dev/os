@@ -1,10 +1,14 @@
 package:
   name: libgcrypt
   version: "1.12.5"
-  epoch: 0 # rebuild to publish libgcrypt-source
+  epoch: 1 # expose supported PQC algorithms (ML-KEM and ML-DSA)
   description: General purpose crypto library based on the code used in GnuPG
   copyright:
     - license: LGPL-2.1-or-later
+  dependencies:
+    runtime:
+      - PQC-MLDSA
+      - PQC-MLKEM
 
 environment:
   contents:
@@ -134,6 +138,134 @@ test:
 
         gcc $(pkg-config --cflags libgcrypt) test.c -o test $(pkg-config --libs libgcrypt)
         ./test
+    - name: ML-KEM and ML-DSA work with the shipped libgcrypt
+      runs: |
+        # One round trip for every ML-KEM and ML-DSA parameter set, and a
+        # damaged ciphertext or another message that must be rejected.
+        cat > pqc.c <<'EOF'
+        #include <gcrypt.h>
+        #include <stdio.h>
+        #include <string.h>
+
+        static const unsigned char message[] = "post-quantum round trip";
+
+        static int fail(const char *algo, const char *what, gcry_error_t err)
+        {
+            fprintf(stderr, "FAIL: %s %s: %s\n", algo, what,
+                    err ? gcry_strerror(err) : "wrong result");
+            return 1;
+        }
+
+        /* ML-KEM (FIPS 203) */
+        static int mlkem(int algo, const char *name, size_t pk_len, size_t sk_len, size_t ct_len)
+        {
+            unsigned char pk[GCRY_KEM_MLKEM1024_PUBKEY_LEN];
+            unsigned char sk[GCRY_KEM_MLKEM1024_SECKEY_LEN];
+            unsigned char ct[GCRY_KEM_MLKEM1024_ENCAPS_LEN];
+            unsigned char sent[GCRY_KEM_MLKEM1024_SHARED_LEN];
+            unsigned char received[GCRY_KEM_MLKEM1024_SHARED_LEN];
+            gcry_error_t err;
+
+            err = gcry_kem_keypair(algo, pk, pk_len, sk, sk_len);
+            if (err)
+                return fail(name, "key generation", err);
+            err = gcry_kem_encap(algo, pk, pk_len, ct, ct_len, sent, sizeof sent, NULL, 0);
+            if (err)
+                return fail(name, "encapsulation", err);
+            err = gcry_kem_decap(algo, sk, sk_len, ct, ct_len, received, sizeof received, NULL, 0);
+            if (err)
+                return fail(name, "decapsulation", err);
+            if (memcmp(sent, received, sizeof sent) != 0)
+                return fail(name, "shared secrets differ", 0);
+            /* A damaged ciphertext must not give the sender's secret. */
+            ct[0] ^= 1;
+            err = gcry_kem_decap(algo, sk, sk_len, ct, ct_len, received, sizeof received, NULL, 0);
+            if (!err && memcmp(sent, received, sizeof sent) == 0)
+                return fail(name, "accepted a damaged ciphertext", 0);
+            printf("ok %s\n", name);
+            return 0;
+        }
+
+        /* ML-DSA (FIPS 204). The s-expression interface keeps the Dilithium names. */
+        static int mldsa(const char *sexp_name, const char *name)
+        {
+            gcry_sexp_t parms = NULL, key = NULL, pkey = NULL, skey = NULL;
+            gcry_sexp_t data = NULL, other = NULL, sig = NULL;
+            gcry_error_t err;
+            int rc = 1;
+
+            err = gcry_sexp_build(&parms, NULL, "(genkey(%s))", sexp_name);
+            if (!err)
+                err = gcry_pk_genkey(&key, parms);
+            if (err) {
+                fail(name, "key generation", err);
+                goto leave;
+            }
+            pkey = gcry_sexp_find_token(key, "public-key", 0);
+            skey = gcry_sexp_find_token(key, "private-key", 0);
+            if (!pkey || !skey) {
+                fail(name, "key pair", 0);
+                goto leave;
+            }
+            err = gcry_sexp_build(&data, NULL, "(data(raw)(value %b))", (int)sizeof message, message);
+            if (!err)
+                err = gcry_sexp_build(&other, NULL, "(data(raw)(value %b))",
+                                      (int)sizeof message - 1, message);
+            if (err) {
+                fail(name, "message", err);
+                goto leave;
+            }
+            err = gcry_pk_sign(&sig, data, skey);
+            if (err) {
+                fail(name, "signing", err);
+                goto leave;
+            }
+            err = gcry_pk_verify(sig, data, pkey);
+            if (err) {
+                fail(name, "verification", err);
+                goto leave;
+            }
+            if (!gcry_pk_verify(sig, other, pkey)) {
+                fail(name, "accepted the signature for another message", 0);
+                goto leave;
+            }
+            printf("ok %s\n", name);
+            rc = 0;
+
+        leave:
+            gcry_sexp_release(sig);
+            gcry_sexp_release(other);
+            gcry_sexp_release(data);
+            gcry_sexp_release(skey);
+            gcry_sexp_release(pkey);
+            gcry_sexp_release(key);
+            gcry_sexp_release(parms);
+            return rc;
+        }
+
+        int main(void)
+        {
+            if (!gcry_check_version(GCRYPT_VERSION)) {
+                fprintf(stderr, "FAIL: libgcrypt is older than its header %s\n", GCRYPT_VERSION);
+                return 1;
+            }
+            gcry_control(GCRYCTL_DISABLE_SECMEM, 0);
+            gcry_control(GCRYCTL_INITIALIZATION_FINISHED, 0);
+
+            return mlkem(GCRY_KEM_MLKEM512, "ML-KEM-512", GCRY_KEM_MLKEM512_PUBKEY_LEN,
+                         GCRY_KEM_MLKEM512_SECKEY_LEN, GCRY_KEM_MLKEM512_ENCAPS_LEN) ||
+                   mlkem(GCRY_KEM_MLKEM768, "ML-KEM-768", GCRY_KEM_MLKEM768_PUBKEY_LEN,
+                         GCRY_KEM_MLKEM768_SECKEY_LEN, GCRY_KEM_MLKEM768_ENCAPS_LEN) ||
+                   mlkem(GCRY_KEM_MLKEM1024, "ML-KEM-1024", GCRY_KEM_MLKEM1024_PUBKEY_LEN,
+                         GCRY_KEM_MLKEM1024_SECKEY_LEN, GCRY_KEM_MLKEM1024_ENCAPS_LEN) ||
+                   mldsa("dilithium2", "ML-DSA-44") ||
+                   mldsa("dilithium3", "ML-DSA-65") ||
+                   mldsa("dilithium5", "ML-DSA-87");
+        }
+        EOF
+
+        gcc $(pkg-config --cflags libgcrypt) pqc.c -o pqc $(pkg-config --libs libgcrypt)
+        ./pqc
     - name: Test hmac256 functional
       runs: |
         set -euo pipefail

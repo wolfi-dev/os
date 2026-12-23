@@ -1,0 +1,443 @@
+name: Run commands against a throwaway Redis or Valkey server
+
+description: |
+  Starts a private Redis (redis-server) or Valkey (valkey-server) server,
+  waits until it answers PING (over TCP, and on the Unix socket when
+  `unix-socket` is set), and exports where it listens. It replaces the
+  hand-written `redis-server &` / `redis-server --daemonize yes` blocks,
+  which use the default port 6379, never stop the server and print nothing
+  when it does not come up.
+
+  The server is the one in the environment: add `redis-<stream>` or
+  `valkey-<stream>`, and its command line client (`redis-cli-<stream>` or
+  `valkey-<stream>-cli`): the step checks readiness with it and fails early
+  when it is missing. `server` picks the binary; the default takes
+  redis-server, else valkey-server. Its data directory, log and pid file are
+  in a temp directory, persistence (RDB and AOF) is off, and it listens on
+  `bind` (default 127.0.0.1). `config` lines are written to a configuration
+  file in that directory, which the server reads with its own quoting rules;
+  the step's own options (port, bind, pid file, log, loglevel, persistence
+  off) come after it and override it.
+
+  `action` selects how long the server lives:
+
+  run (default): start the server, run the caller's `run` commands with the
+    connection environment exported, and always stop the server and remove
+    its files afterwards. On failure it prints the server log. The port is
+    `port`, or a free one when `port` is empty. `run` runs with
+    `set -e -o pipefail`, like a melange `runs:` block; a failing command
+    fails the step. Use it in `test:` and wherever one step can hold every
+    command that needs the server.
+
+  start: start the server and leave it running after this step, for a later
+    step that cannot be wrapped, such as an upstream-tests gate in the build
+    (upstream-tests/go-test and the like run as their own steps).
+    `port` must be set, because the environment of this step does not reach
+    the next one: give the gate step the address through its own
+    `environment:`, e.g. `TEST_REDIS_URI: redis://127.0.0.1:6390`. Pair it
+    with a `stop` step after the gate. If the gate fails, the build stops
+    before `stop` runs and the server log is not printed: re-run with
+    `action: run` to debug. upstream-tests/pytest runs its suite in a
+    network namespace of its own (only its own loopback), so a pytest gate
+    cannot reach this server over TCP; a `unix-socket` path is reachable.
+    upstream-tests/go-test has no such isolation and reaches 127.0.0.1.
+
+  stop: stop the server a `start` step left running (same `name`), print
+    the tail of its log, and fail if it had already exited.
+
+  The step exports, for `run` (and prints, for `start`):
+    REDIS_HOST            127.0.0.1
+    REDIS_PORT            the TCP port
+    REDIS_URL             redis://[:PASSWORD@]127.0.0.1:REDIS_PORT/0
+    REDIS_SOCKET          the Unix socket, when `unix-socket` is set
+    REDIS_PASSWORD        `password`, when set
+    REDIS_SERVICE_DIR     the temp directory
+    REDIS_SERVICE_LOG     the server log
+    REDIS_SERVICE_SERVER  the server binary
+  The redis-py, go-redis and similar clients read none of these by
+  themselves: pass them to the suite as it expects.
+
+  Examples:
+    test:
+      environment:
+        contents:
+          packages:
+            - redis-${{vars.redis-stream}}
+            - redis-cli-${{vars.redis-stream}}
+      pipeline:
+        - uses: test/service/redis
+          with:
+            run: |
+              redis_exporter --redis.addr="$REDIS_URL" --web.listen-address=127.0.0.1:9121 &
+              ...
+
+    # A Go suite in the build that reads TEST_REDIS_URI.
+    pipeline:
+      - uses: go/build
+        ...
+      - uses: test/service/redis
+        with:
+          action: start
+          port: "6390"
+      - uses: upstream-tests/go-test
+        environment:
+          TEST_REDIS_URI: redis://127.0.0.1:6390
+      - uses: test/service/redis
+        with:
+          action: stop
+
+needs:
+  packages:
+    - busybox
+
+inputs:
+  action:
+    description: |
+      run (start, run `run`, stop), start (leave the server running for
+      later steps) or stop (stop a server a start step left running).
+    default: run
+  run:
+    description: Shell commands to run (with set -e -o pipefail, like a runs block) while the server is up. Required for action run.
+    default: ""
+  name:
+    description: |
+      Instance name, for more than one server in a build or a start/stop
+      pair. Letters, digits and dashes.
+    default: redis
+  server:
+    description: |
+      Server binary: redis-server, valkey-server, or a path. Default: the
+      first of redis-server and valkey-server on PATH.
+    default: ""
+  port:
+    description: |
+      TCP port on 127.0.0.1. Empty picks a free one (action run only); start
+      needs a fixed port.
+    default: ""
+  bind:
+    description: |
+      Addresses to listen on (redis.conf bind). Add ::1 for suites that dial
+      "localhost" and may resolve it to the IPv6 loopback first. Keep
+      127.0.0.1 in the list: the readiness check and REDIS_URL use it.
+    default: 127.0.0.1
+  password:
+    description: |
+      requirepass for the default user. Empty for no password. REDIS_URL
+      carries it as is, so use URL-safe characters if the suite reads
+      REDIS_URL.
+    default: ""
+  unix-socket:
+    description: |
+      "true" to also listen on a Unix socket in the temp directory, or an
+      absolute path for the socket (for suites that hard-code one, e.g.
+      /tmp/redis.sock). Exported as REDIS_SOCKET. "false" for TCP only.
+    default: "false"
+  config:
+    description: |
+      Extra server directives, one per line, as in redis.conf (the server
+      reads them as a configuration file, with its quoting rules), e.g.
+      "maxmemory 64mb" or "enable-debug-command yes". The step's own
+      options (port, bind, pid file, log, loglevel, persistence off) override
+      them.
+    default: ""
+  start-timeout:
+    description: Seconds to wait for the server to answer PING or to exit.
+    default: "60"
+  timeout:
+    description: Wall-clock limit for `run`, in seconds.
+    default: "1800"
+
+pipeline:
+  - name: test/service/redis
+    runs: |
+      fail_early() {
+        echo "test/service/redis: FAILED: $*"
+        exit 1
+      }
+      # Every input reaches the shell through a quoted here-document, so
+      # quotes, $, |, ; and the like in a value stay as written.
+      in=$(mktemp -d /tmp/test-service-redis-in.XXXXXX)
+      trap 'rm -rf "$in"' EXIT
+      cat > "$in/action" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.action}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/name" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.name}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/server" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.server}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/port" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.port}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/bind" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.bind}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/password" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.password}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/unix-socket" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.unix-socket}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/start-timeout" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.start-timeout}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/timeout" <<'__REDIS_SERVICE_IN__'
+      ${{inputs.timeout}}
+      __REDIS_SERVICE_IN__
+      cat > "$in/config" <<'__REDIS_SERVICE_CONFIG__'
+      ${{inputs.config}}
+      __REDIS_SERVICE_CONFIG__
+      cat > "$in/run.sh" <<'__REDIS_SERVICE_RUN__'
+      ${{inputs.run}}
+      __REDIS_SERVICE_RUN__
+      action=$(cat "$in/action")
+      name=$(cat "$in/name")
+      srv=$(cat "$in/server")
+      port=$(cat "$in/port")
+      bind=$(cat "$in/bind")
+      pw=$(cat "$in/password")
+      sockin=$(cat "$in/unix-socket")
+      stimeout=$(cat "$in/start-timeout")
+      rtimeout=$(cat "$in/timeout")
+      case "$name" in
+        ""|*[!A-Za-z0-9-]*) fail_early "name '$name': use letters, digits and dashes" ;;
+      esac
+      for n in "port:$port" "start-timeout:$stimeout" "timeout:$rtimeout"; do
+        case "${n#*:}" in
+          *[!0-9]*) fail_early "${n%%:*} is '${n#*:}': want a number" ;;
+        esac
+      done
+      [ -n "$stimeout" ] || fail_early "start-timeout is empty: want a number"
+      [ -n "$rtimeout" ] || fail_early "timeout is empty: want a number"
+      case "$bind" in
+        ""|*[!0-9A-Fa-f.:\ ]*) fail_early "bind is '$bind': want IP addresses separated by spaces" ;;
+      esac
+      base="/tmp/test-service-redis-$name"
+      state="$base/state"
+      sock=""
+
+      ping() {
+        # ping <port>: 0 when the server answers PONG.
+        if [ -n "$pw" ]; then
+          out=$(REDISCLI_AUTH="$pw" "$REDIS_SERVICE_CLI" -h 127.0.0.1 -p "$1" PING 2>/dev/null) || return 1
+        else
+          out=$("$REDIS_SERVICE_CLI" -h 127.0.0.1 -p "$1" PING 2>/dev/null) || return 1
+        fi
+        [ "$out" = PONG ]
+      }
+      ping_sock() {
+        # ping_sock: 0 when there is no socket, or the server answers PONG on it.
+        [ -n "$sock" ] || return 0
+        if [ -n "$pw" ]; then
+          out=$(REDISCLI_AUTH="$pw" "$REDIS_SERVICE_CLI" -s "$sock" PING 2>/dev/null) || return 1
+        else
+          out=$("$REDIS_SERVICE_CLI" -s "$sock" PING 2>/dev/null) || return 1
+        fi
+        [ "$out" = PONG ]
+      }
+      alive() {
+        [ -s "$base/server.pid" ] && kill -0 "$(cat "$base/server.pid")" 2>/dev/null
+      }
+      show_log() {
+        if [ -s "$base/server.log" ]; then
+          echo "===== $1 server log (last 300 lines) ====="
+          tail -n 300 "$base/server.log"
+        fi
+      }
+      stop_server() {
+        # stop_server: SIGTERM, wait, then SIGKILL. 0 when no server is left.
+        if ! alive; then
+          return 0
+        fi
+        pid=$(cat "$base/server.pid")
+        if ! kill "$pid" 2>/dev/null; then
+          return 0
+        fi
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$stimeout" ]; do
+          sleep 1
+          i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+          if kill -9 "$pid" 2>/dev/null; then
+            sleep 1
+          fi
+        fi
+        ! kill -0 "$pid" 2>/dev/null
+      }
+
+      rm_socket() {
+        # The socket path is checked to be unused before the server starts,
+        # so a socket there now is this server's: remove it, also after a
+        # kill -9 or a crash, so the next step can use the same path.
+        if [ -n "$sock" ] && [ -S "$sock" ]; then
+          rm -f "$sock"
+        fi
+      }
+
+      if [ "$action" = stop ]; then
+        [ -f "$state.server" ] || fail_early "no server named $name was started (action start) in this build"
+        # Written as data by the start step, read back as data.
+        REDIS_SERVICE_SERVER=$(cat "$state.server")
+        sock=$(cat "$state.sock")
+        if alive; then
+          stop_server || fail_early "the server would not stop"
+          show_log "$REDIS_SERVICE_SERVER ($name)"
+          rm_socket
+          rm -rf "$base"
+          echo "test/service/redis: $name stopped"
+          exit 0
+        fi
+        show_log "$REDIS_SERVICE_SERVER ($name)"
+        rm_socket
+        rm -rf "$base"
+        fail_early "the server had exited before the stop step (see the server log above)"
+      fi
+
+      case "$action" in
+        run) grep -q '[^[:space:]]' "$in/run.sh" || fail_early "action run needs run commands" ;;
+        start) [ -n "$port" ] || fail_early "action start needs a fixed port: the next step cannot see this step's environment" ;;
+        *) fail_early "action '$action': want run, start or stop" ;;
+      esac
+
+      if [ -z "$srv" ]; then
+        for s in redis-server valkey-server; do
+          if command -v "$s" >/dev/null 2>&1; then
+            srv="$s"
+            break
+          fi
+        done
+        [ -n "$srv" ] || fail_early "no redis-server or valkey-server on PATH; add redis-<stream> or valkey-<stream> to the environment"
+      fi
+      srvpath=$(command -v "$srv") || fail_early "server '$srv' not found"
+      case "$(basename "$(readlink -f "$srvpath")")" in
+        valkey-*) cliname=valkey-cli ;;
+        *) cliname=redis-cli ;;
+      esac
+      REDIS_SERVICE_CLI=$(command -v "$cliname" 2>/dev/null) || \
+        fail_early "no $cliname on PATH: add the server stream's -cli subpackage (redis-cli-<stream> or valkey-<stream>-cli) to the environment"
+      version=$("$srvpath" --version 2>/dev/null | head -n1)
+
+      [ -e "$base" ] && fail_early "$base exists: a server named $name is already running (use another name, or stop it first)"
+      mkdir -p "$base"
+      ok=0
+      cleanup() {
+        rm -rf "$in"
+        # A started server outlives this step only after a successful start.
+        if [ "$action" = start ] && [ "$ok" -eq 1 ]; then
+          return 0
+        fi
+        if ! stop_server; then
+          echo "test/service/redis: WARNING: the server (pid $(cat "$base/server.pid" 2>/dev/null)) did not stop"
+          ok=0
+        fi
+        if [ "$ok" -ne 1 ]; then
+          show_log "$srvpath"
+        fi
+        rm_socket
+        rm -rf "$base"
+        if [ "$ok" -ne 1 ]; then
+          exit 1
+        fi
+      }
+      trap cleanup EXIT
+
+      sock=""
+      case "$sockin" in
+        true) sock="$base/redis.sock" ;;
+        false) ;;
+        /*)
+          # Check before taking the path: cleanup removes $sock.
+          [ -e "$sockin" ] && fail_early "unix-socket $sockin already exists"
+          sock="$sockin"
+          ;;
+        *) fail_early "unix-socket is '$sockin': want true, false or an absolute path" ;;
+      esac
+      # The server reads `config` as a configuration file (its own quoting
+      # rules), then the options below, which override it.
+      cp "$in/config" "$base/extra.conf"
+      cp "$in/run.sh" "$base/run.sh"
+      # loglevel notice: the readiness check reads the "Ready to accept
+      # connections" notice, so a `config` loglevel cannot hide it.
+      set -- --loglevel notice --protected-mode no --daemonize yes --pidfile "$base/server.pid" \
+        --logfile "$base/server.log" --dir "$base" --save "" --appendonly no
+      # One --bind with every address: a second --bind replaces the first.
+      set -- "$@" --bind
+      for b in $bind; do
+        set -- "$@" "$b"
+      done
+      if [ -n "$sock" ]; then
+        set -- "$@" --unixsocket "$sock" --unixsocketperm 700
+      fi
+      if [ -n "$pw" ]; then
+        set -- "$@" --requirepass "$pw"
+      fi
+
+      if [ -n "$port" ]; then
+        fixed=1
+      else
+        port=$((20000 + $$ % 20000))
+        fixed=0
+      fi
+      tries=0
+      while :; do
+        : > "$base/server.log"
+        rm -f "$base/server.pid"
+        "$srvpath" "$base/extra.conf" --port "$port" "$@" > "$base/start.out" 2>&1 || {
+          cat "$base/start.out"; fail_early "$srv did not start (see the server log below)"; }
+        i=0
+        up=0
+        while [ "$i" -lt "$stimeout" ]; do
+          # Our server must be the one answering: with a fixed port, another
+          # server may already hold it while this one failed to bind. With
+          # unix-socket set, the socket must answer too.
+          if alive && grep -q 'Ready to accept connections' "$base/server.log" && ping "$port" && ping_sock; then
+            up=1
+            break
+          fi
+          if [ "$i" -ge 2 ] && ! alive; then
+            break
+          fi
+          sleep 1
+          i=$((i + 1))
+        done
+        if [ "$up" -eq 1 ]; then
+          break
+        fi
+        stop_server
+        tries=$((tries + 1))
+        if [ "$fixed" -eq 0 ] && grep -qE 'Address already in use|Could not create server TCP' "$base/server.log" && [ "$tries" -lt 20 ]; then
+          port=$((port + 1))
+          continue
+        fi
+        fail_early "$srv did not answer PING on 127.0.0.1:$port${sock:+ and $sock} within ${stimeout}s (see the server log below)"
+      done
+
+      export REDIS_HOST=127.0.0.1 REDIS_PORT="$port"
+      if [ -n "$pw" ]; then
+        export REDIS_PASSWORD="$pw"
+        export REDIS_URL="redis://:$pw@127.0.0.1:$port/0"
+      else
+        export REDIS_URL="redis://127.0.0.1:$port/0"
+      fi
+      if [ -n "$sock" ]; then
+        export REDIS_SOCKET="$sock"
+      fi
+      export REDIS_SERVICE_DIR="$base" REDIS_SERVICE_LOG="$base/server.log" REDIS_SERVICE_SERVER="$srvpath"
+      echo "test/service/redis: $version up as $name on 127.0.0.1:$port${REDIS_SOCKET:+ and $REDIS_SOCKET}"
+
+      if [ "$action" = start ]; then
+        printf '%s\n' "$srvpath" > "$state.server"
+        printf '%s\n' "$sock" > "$state.sock"
+        ok=1
+        echo "test/service/redis: $name keeps running for later steps; stop it with action: stop"
+        exit 0
+      fi
+
+      rc=0
+      timeout "$rtimeout" sh -e -o pipefail "$base/run.sh" || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        fail_early "run exited $rc"
+      fi
+      ok=1

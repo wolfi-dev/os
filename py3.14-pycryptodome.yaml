@@ -1,7 +1,7 @@
 package:
   name: py3.14-pycryptodome
   version: "4.8.0"
-  epoch: 1 # expose supported PQC algorithms (ML-KEM, ML-DSA and SLH-DSA)
+  epoch: 2 # expose Composite ML-DSA of RFC 10073
   description: Cryptographic library for Python
   copyright:
     - license: BSD-3-Clause
@@ -9,6 +9,7 @@ package:
     runtime:
       - PQC-MLDSA
       - PQC-MLKEM
+      - PQC-RFC-10073
       - PQC-SLHDSA
   resources:
     cpu: "1"
@@ -119,3 +120,86 @@ test:
         EOF
 
         python${{vars.python-version}} pqc.py
+    # The PQC-RFC-10073 dependency of this package says that it has
+    # Composite ML-DSA as that RFC defines it.
+    - name: Composite ML-DSA of RFC 10073 works with the shipped pycryptodome
+      runs: |
+        # The certificate is the self-signed one that appendix E of the RFC
+        # gives for id-MLDSA44-Ed25519-SHA512, so a module that follows an
+        # earlier draft fails on it.
+        cat > composite.py <<'EOF'
+        import sys
+
+        from Crypto.IO import PEM
+        from Crypto.PublicKey import Hybrid
+        from Crypto.Signature import composite
+        from Crypto.Util.asn1 import DerBitString, DerSequence
+
+        MESSAGE = b"composite ML-DSA round trip"
+        CONTEXT = b"melange test"
+
+        # RFC 10073, table 6: public key and signature bytes. An RSA public key has
+        # this size with e = 65537. An ECDSA signature is DER, so its size is a maximum.
+        SIZES = {
+            "MLDSA44-RSA2048-PSS-SHA256": (1582, 2676),
+            "MLDSA44-RSA2048-PKCS15-SHA256": (1582, 2676),
+            "MLDSA44-Ed25519-SHA512": (1344, 2484),
+            "MLDSA44-ECDSA-P256-SHA256": (1377, 2492),
+            "MLDSA65-RSA3072-PSS-SHA512": (2350, 3693),
+            "MLDSA65-RSA3072-PKCS15-SHA512": (2350, 3693),
+            "MLDSA65-RSA4096-PSS-SHA512": (2478, 3821),
+            "MLDSA65-RSA4096-PKCS15-SHA512": (2478, 3821),
+            "MLDSA65-ECDSA-P256-SHA512": (2017, 3381),
+            "MLDSA65-ECDSA-P384-SHA512": (2049, 3413),
+            "MLDSA65-Ed25519-SHA512": (1984, 3373),
+            "MLDSA87-ECDSA-P384-SHA512": (2689, 4731),
+            "MLDSA87-Ed448-SHAKE256": (2649, 4741),
+            "MLDSA87-RSA3072-PSS-SHA512": (2990, 5011),
+            "MLDSA87-RSA4096-PSS-SHA512": (3118, 5139),
+            "MLDSA87-ECDSA-P521-SHA512": (2725, 4766),
+        }
+
+
+        def rejects(verify, *args):
+            try:
+                verify(*args)
+            except ValueError:
+                return True
+            return False
+
+
+        # Test 2 of RFC 10073, appendix E: the signature of the self-signed
+        # certificate verifies with the key in that certificate.
+        pem = open(sys.argv[1]).read()
+        certificate = DerSequence().decode(PEM.decode(pem)[0])
+        tbs = certificate[0]
+        signature = DerBitString().decode(certificate[2]).value
+        key = Hybrid.import_key(pem)
+        assert key.param_set is Hybrid.MLDSA44_ED25519_SHA512, key.param_set
+        verifier = composite.new(key, "rfc10073")
+        verifier.verify(tbs, signature)
+        assert rejects(verifier.verify, tbs + b"!", signature)
+        print("ok RFC 10073 certificate for", key.param_set.value)
+
+        # One round trip for every combination the module has, through the X.509
+        # encoding of the public key: all of RFC 10073 but the two with brainpool curves.
+        param_sets = [p for p in Hybrid.ParamSet if p.name.startswith("MLDSA")]
+        assert sorted(p.value for p in param_sets) == sorted(SIZES), param_sets
+        for param_set in param_sets:
+            public_bytes, signature_bytes = SIZES[param_set.value]
+            key = Hybrid.generate(param_set=param_set)
+            public = Hybrid.import_key(key.public_key().export_key(format="DER"))
+            assert public.param_set is param_set, param_set.value
+            assert len(public.pk) == public_bytes, (param_set.value, len(public.pk))
+            signature = composite.new(key, "rfc10073", context=CONTEXT).sign(MESSAGE)
+            slack = 8 if "ECDSA" in param_set.value else 0
+            assert signature_bytes - slack <= len(signature) <= signature_bytes, (param_set.value, len(signature))
+            verifier = composite.new(public, "rfc10073", context=CONTEXT)
+            verifier.verify(MESSAGE, signature)
+            assert rejects(verifier.verify, MESSAGE + b"!", signature), param_set.value
+            # The context is signed too: the signature is not valid without it.
+            assert rejects(composite.new(public, "rfc10073").verify, MESSAGE, signature), param_set.value
+            print("ok", param_set.value)
+        EOF
+
+        python${{vars.python-version}} composite.py pqc/rfc10073-mldsa44-ed25519.pem

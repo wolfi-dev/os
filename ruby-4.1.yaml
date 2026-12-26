@@ -1,0 +1,545 @@
+package:
+  name: ruby-4.1
+  version: "4.1.0"
+  epoch: 0 # new stream
+  description: "the Ruby programming language"
+  copyright:
+    - license: Ruby
+    - license: BSD-2-Clause
+  dependencies:
+    provides:
+      - ruby=${{package.full-version}}
+      # These are bundled gems
+      - ruby${{vars.ruby-major-version}}-csv
+      - ruby${{vars.ruby-major-version}}-base64
+      - ruby${{vars.ruby-major-version}}-drb
+      - ruby${{vars.ruby-major-version}}-logger
+      - ruby${{vars.ruby-major-version}}-ostruct
+    runtime:
+      - glibc
+      - gmp
+      - libgcc
+      - yaml
+      - zlib
+  resources:
+    cpu: "5"
+    memory: 9Gi
+
+environment:
+  environment:
+    CFLAGS: -DOPENSSL_NO_ENGINE -DOPENSSL_NO_DSA -DOPENSSL_NO_DH
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - coreutils
+      - expat-dev
+      - gdbm-dev
+      - glibc-${{vars.glibc-version}}-dev
+      - gmp-dev
+      - graphviz
+      - jemalloc-dev
+      - libffi-dev
+      - libxcrypt-dev
+      - linux-headers
+      - mpdecimal-dev
+      - ncurses-dev
+      - openssl-${{vars.openssl-version}}-dev
+      - pkgconf
+      - readline-dev
+      - ruby-4.0
+      - rust-${{vars.rust-version}}
+      - tk-dev
+      - yaml-dev
+      - zlib-dev
+
+vars:
+  glibc-version: "2.44"
+  openssl-version: "4.0"
+  prefix: /usr
+  rust-version: "1.100"
+
+var-transforms:
+  - from: ${{package.version}}
+    match: (\d+\.\d+).*
+    replace: $1
+    to: ruby-major-version
+  # Previews and release candidates are 4.1.0_preN and 4.1.0_rcN in APK
+  # terms, so they sort before 4.1.0; upstream names them 4.1.0-previewN and
+  # 4.1.0-rcN. A release version is left as it is. The update block maps
+  # the other way.
+  - from: ${{package.version}}
+    match: _pre(\d+)$
+    replace: -preview$1
+    to: ruby-version-pre
+  - from: ${{vars.ruby-version-pre}}
+    match: _rc(\d+)$
+    replace: -rc$1
+    to: ruby-version
+
+pipeline:
+  # The release tarball, not the git tag: it carries the bundled gems as
+  # .gem files and a generated configure, so the build fetches nothing. A
+  # build from the tag downloads the bundled gems during make.
+  - uses: fetch # blocked-custom-format: the release tarball packs the bundled gems, which a git checkout lacks and make would download during the build
+    with:
+      uri: https://cache.ruby-lang.org/pub/ruby/${{vars.ruby-major-version}}/ruby-${{vars.ruby-version}}.tar.gz
+      expected-sha256: 26d71377347b7d8c608b562684ebdcd052737586da1b0891c4766ec65a6be2d3
+
+  # The json default gem in 4.1.0 is 3.3.2, later than 3.2.0, which already
+  # had the 2.19.x fixes and ruby/json#1084 that ruby-4.0 syncs and patches
+  # in, so it is shipped as upstream bundles it. The tests check those fixes.
+  #
+  # The openssl default gem in 4.1.0 is 4.1.0, and its KDF.pbkdf2_hmac still
+  # has no pkcs5 argument. Its code differs from what ruby-4.0 syncs (it
+  # releases the GVL in KDF.pbkdf2_hmac and keeps the OpenSSL error queue
+  # across it), so the pkcs5 patch that ruby-4.0 carries is ported onto it in
+  # place.
+  - uses: patch
+    with:
+      patches: |
+        0001-Add-pkcs5-argument-to-OpenSSL-KDF.pbkdf2_hmac.patch
+
+  # ZJIT needs no configure flag: configure builds it in by itself when a
+  # Rust toolchain is present, alongside YJIT.
+  # The tarball's pre-generated configure has an old C++11 probe that fails
+  # under GCC 16, which defaults to C++20, so it would record CXX as
+  # "g++ -std=gnu++11" in rbconfig and build every C++ extension as C++11
+  # (charlock_holmes then fails against ICU). An empty
+  # ac_cv_prog_cxx_cxx11 skips the probe and keeps the compiler's default.
+  # It can go once a release tarball's configure passes that probe.
+  - uses: autoconf/configure
+    with:
+      opts: |
+        ac_cv_prog_cxx_cxx11= \
+        --target=${{host.triplet.gnu}} \
+        --enable-shared \
+        --disable-rpath \
+        --enable-mkmf-verbose \
+        --enable-yjit \
+        --with-jemalloc
+
+  - uses: autoconf/make
+
+  # Extract the bundled gems from the .gem files the tarball carries
+  - uses: autoconf/make
+    with:
+      opts: extract-gems
+
+  # Build documentation
+  - uses: autoconf/make
+    with:
+      opts: rdoc capi
+
+  - uses: autoconf/make-install
+
+  # Upstream's make test (bootstrap and basic tests). Ruby prints its own
+  # pass count; the pipeline goes by make's exit status alone.
+  - uses: upstream-tests/make-check
+    with:
+      target: test
+      harness: custom
+
+  - runs: |
+      # Ignore the patch version of ruby since ruby will install under the
+      # version of the latest standard library. Should produce the string 4.1.*
+      RUBYWILD="${{vars.ruby-major-version}}.*"
+
+      RUBYDIR=${{targets.destdir}}${{vars.prefix}}/lib/ruby/$RUBYWILD
+      rm -rf ${RUBYDIR}/bundler
+      rm -f ${RUBYDIR}/bundler.rb
+
+      GEMDIR=${{targets.destdir}}${{vars.prefix}}/lib/ruby/gems/$RUBYWILD
+      rm -rf ${GEMDIR}/gems/bundler-*
+      rm -f ${GEMDIR}/specifications/default/bundler-*.gemspec
+
+      rm -f ${{targets.destdir}}/usr/bin/bundle \
+         ${{targets.destdir}}/usr/bin/bundler
+
+  - runs: |
+      find ${{targets.destdir}} -name 'mkmf.log' -exec rm {} \;
+
+  - uses: strip
+
+subpackages:
+  - name: "ruby-${{vars.ruby-major-version}}-doc"
+    description: "ruby documentation"
+    pipeline:
+      - uses: split/manpages
+      - runs: |
+          mkdir -p "${{targets.subpkgdir}}"/usr/share
+          mv "${{targets.destdir}}"/usr/share/doc "${{targets.subpkgdir}}"/usr/share/
+          mv "${{targets.destdir}}"/usr/share/ri "${{targets.subpkgdir}}"/usr/share/
+    test:
+      pipeline:
+        - uses: test/tw/docs
+
+  - name: "ruby-${{vars.ruby-major-version}}-dev"
+    description: "ruby development headers"
+    dependencies:
+      runtime:
+        - jemalloc-dev
+    pipeline:
+      - uses: split/dev
+    test:
+      pipeline:
+        - uses: test/tw/devpackage
+        - uses: test/pkgconf
+        - uses: test/tw/ldd-check
+
+update:
+  enabled: true
+  github:
+    identifier: ruby/ruby
+    strip-prefix: v
+    tag-filter-prefix: v4.1.
+  # Upstream's v4.1.0-previewN and v4.1.0-rcN are 4.1.0_preN and
+  # 4.1.0_rcN here, so that they sort before 4.1.0.
+  version-transform:
+    - match: -preview(\d+)$
+      replace: _pre$1
+    - match: -rc(\d+)$
+      replace: _rc$1
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby${{vars.ruby-major-version}}-bundler
+  pipeline:
+    - name: Test binaries
+      runs: |
+        ruby --version
+        # --version names a preview or release candidate (4.1.0preview2);
+        # RUBY_VERSION is 4.1.0 for all of them and for the release.
+        test "$(ruby -e 'print RUBY_VERSION')" = "$(echo '${{package.version}}' | sed -E 's/_(pre|rc)[0-9]*$//')"
+
+        cat <<EOF >> /tmp/hello.rb
+        puts("Hello Wolfi!")
+        EOF
+
+        ruby /tmp/hello.rb
+    - name: rbconfig's CXX names a compiler and no -std flag
+      runs: |
+        # rbconfig's CXX is what mkmf compiles C++ extensions with; a -std
+        # flag there (configure's C++11 fallback) breaks gems whose
+        # libraries need a newer standard.
+        cxx="$(ruby -rrbconfig -e 'print RbConfig::CONFIG["CXX"]')"
+        echo "CXX: $cxx"
+        if [ -z "$cxx" ]; then echo "rbconfig CXX is empty"; exit 1; fi
+        case "$cxx" in
+          *-std=*) echo "rbconfig CXX carries a -std flag: $cxx"; exit 1 ;;
+        esac
+    - uses: test/tw/ldd-check
+    - name: Validate HTTPS support
+      runs: |
+        # A TLS server on loopback with a throwaway CA; Net::HTTP must verify
+        # its certificate and fetch over it, and must refuse it without the CA.
+        cat >/tmp/https.rb <<'EOF'
+        require "net/http"
+        require "openssl"
+        key = OpenSSL::PKey::EC.generate("prime256v1")
+        name = OpenSSL::X509::Name.parse("/CN=localhost")
+        cert = OpenSSL::X509::Certificate.new
+        cert.version = 2
+        cert.serial = 1
+        cert.subject = cert.issuer = name
+        cert.public_key = key
+        cert.not_before = Time.now - 60
+        cert.not_after = Time.now + 3600
+        ef = OpenSSL::X509::ExtensionFactory.new(cert, cert)
+        cert.add_extension(ef.create_extension("basicConstraints", "CA:TRUE", true))
+        cert.add_extension(ef.create_extension("subjectAltName", "DNS:localhost,IP:127.0.0.1"))
+        cert.sign(key, "SHA256")
+        ctx = OpenSSL::SSL::SSLContext.new
+        ctx.cert = cert
+        ctx.key = key
+        tcp = TCPServer.new("127.0.0.1", 0)
+        port = tcp.addr[1]
+        ssl = OpenSSL::SSL::SSLServer.new(tcp, ctx)
+        server = Thread.new do
+          2.times do
+            conn = ssl.accept rescue next
+            conn.gets("\r\n\r\n")
+            conn.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            conn.close
+          end
+        end
+        store = OpenSSL::X509::Store.new
+        store.add_cert(cert)
+        http = Net::HTTP.new("127.0.0.1", port)
+        http.use_ssl = true
+        http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+        http.cert_store = store
+        body = http.get("/").body
+        abort "unexpected body #{body.inspect}" unless body == "ok"
+        puts "ok: verified HTTPS GET over #{OpenSSL::OPENSSL_LIBRARY_VERSION}"
+        begin
+          other = Net::HTTP.new("127.0.0.1", port)
+          other.use_ssl = true
+          other.verify_mode = OpenSSL::SSL::VERIFY_PEER
+          other.cert_store = OpenSSL::X509::Store.new
+          other.get("/")
+          abort "certificate from an unknown CA accepted"
+        rescue OpenSSL::SSL::SSLError => e
+          abort "unexpected SSL error: #{e.message}" unless e.message.include?("certificate verify failed")
+          puts "ok: unknown CA refused (certificate verify failed)"
+        end
+        server.join(5)
+        EOF
+        ruby /tmp/https.rb
+    - name: OpenSSL::KDF.pbkdf2_hmac takes the pkcs5 argument
+      runs: |
+        cat >/tmp/pbkdf2.rb <<'EOF'
+        require "openssl"
+        # RFC 6070, c=1: below the SP 800-132 lower bounds that pkcs5: 0
+        # enforces.
+        args = { salt: "salt", iterations: 1, length: 20, hash: "sha1" }
+        want = ["0c60c80f961f0e71f3a9b524af6012062fe037a6"].pack("H*")
+        got = OpenSSL::KDF.pbkdf2_hmac("password", **args)
+        abort "default: wrong key #{got.unpack1("H*")}" unless got == want
+        got = OpenSSL::KDF.pbkdf2_hmac("password", **args, pkcs5: 1)
+        abort "pkcs5: 1: wrong key #{got.unpack1("H*")}" unless got == want
+        puts "ok: default and pkcs5: 1 derive the RFC 6070 key"
+        begin
+          OpenSSL::KDF.pbkdf2_hmac("password", **args, pkcs5: 0)
+          abort "pkcs5: 0 did not enforce the lower bounds"
+        rescue OpenSSL::KDF::KDFError => e
+          puts "ok: pkcs5: 0 -> #{e.message}"
+        end
+        EOF
+        ruby /tmp/pbkdf2.rb
+    - name: Regexp compiler rejects overflowing repeat/null-check IDs (CVE-2026-110264)
+      runs: |
+        cat >/tmp/regexp-cve.rb <<'EOF'
+        { "(?:foobar){0,100}" => /too many range repeat/,
+          "(?:(?:foo)?|(?:bar)?)*" => /too many null check/ }.each do |pat, want|
+          begin
+            Regexp.new(pat * 100000)
+            abort "not rejected: #{pat} * 100000"
+          rescue RegexpError => e
+            abort "wrong error for #{pat}: #{e.message[0, 80]}" unless e.message =~ want
+            puts "ok: #{pat} * 100000 -> #{e.message[0, 40]}"
+          end
+        end
+        EOF
+        ruby /tmp/regexp-cve.rb
+    - name: Regexp compiler does not unroll an overflowing quantifier expansion (CVE-2026-97229)
+      runs: |
+        cat >/tmp/regexp-cve-2026-97229.rb <<'EOF'
+        $stdout.sync = true
+        # ruby/ruby#19020: the expansion check computed (tlen + SIZE_OP_PUSH) * upper
+        # in int. A ~40 KB body with upper 60000 wraps it negative, so the
+        # compiler unrolled all 60000 copies (~2.4 GB) with jump offsets taken
+        # from the wrapped length: the compile ran out of memory, or matching
+        # then jumped outside the program.
+        body = "a" * 40_000
+        begin
+          re = Regexp.new("(?:#{body}){0,60000}")
+        rescue RegexpError => e
+          abort "bounded repeat: unexpected RegexpError: #{e.message[0, 120]}"
+        end
+        m = re.match("#{body}#{body}b")
+        abort "bounded repeat: expected two bodies, got #{m && m[0].length}" unless m && m[0] == body * 2
+        puts "ok: bounded quantifier expansion"
+        # The unbounded form (tlen * lower) used to hang unrolling.
+        ["(?:.{90000,}){90000}", "(?:.{46341,}){46341}"].each do |src|
+          abort "unexpected match: #{src}" unless Regexp.new(src).match("x" * 10).nil?
+          puts "ok: #{src} compiled"
+        end
+        EOF
+        # A regressed compile can hang while growing memory. Ruby defers SIGTERM
+        # to an interrupt check that regexp compilation never reaches, so a
+        # plain timeout cannot stop it: use SIGKILL.
+        timeout -s KILL 60 ruby /tmp/regexp-cve-2026-97229.rb
+    - name: Regexp parser does not double free on invalid repeat ranges (ruby/ruby#13332)
+      runs: |
+        cat >/tmp/regexp-double-free.rb <<'EOF'
+        $stdout.sync = true
+        # A tokenizer error after "|" freed the first branch twice. One double
+        # free is silent under jemalloc (which ruby links), so repeat it until a
+        # duplicated free-list entry corrupts the heap; glibc aborts at once.
+        # The second Regexp.new reuses the freed nodes' size classes and is
+        # where the corruption surfaces: keep it.
+        10_000.times do |i|
+          begin
+            Regexp.new("|{2,1}")
+            abort "not rejected: |{2,1}"
+          rescue RegexpError => e
+            abort "wrong error for |{2,1}: #{e.message}" unless e.message.include?("upper is smaller than lower")
+          end
+          Regexp.new("(?:x#{i % 97}|y)+z")
+        end
+        puts "ok: |{2,1} rejected 10000 times without heap corruption"
+        EOF
+        timeout -s KILL 60 ruby /tmp/regexp-double-free.rb
+    - name: "Regexp parser does not leak on a compile error in a later alternation branch (ruby Bug #22384)"
+      runs: |
+        cat >/tmp/regexp-alternation-leak.rb <<'EOF'
+        $stdout.sync = true
+        # parse_subexp freed the alternation list but not the failed branch, so
+        # each such compile error, and every /(?:a|b)c(d)/.to_s, left parse
+        # nodes that were never freed (a resource leak, not an information
+        # leak): 300000 iterations grew RSS by ~77 MB.
+        def rss_kb = File.read("/proc/self/status")[/VmRSS:\s+(\d+)/, 1].to_i
+        code = proc do
+          Regexp.new("a|b(c") rescue nil
+          /(?:a|b)c(d)/.to_s
+        end
+        1_000.times(&code)
+        GC.start
+        before = rss_kb
+        300_000.times(&code)
+        GC.start
+        growth = rss_kb - before
+        abort "RSS grew #{growth} kB over 300000 failed compiles" if growth > 20_000
+        puts "ok: RSS grew #{growth} kB over 300000 failed compiles"
+        EOF
+        timeout -s KILL 120 ruby /tmp/regexp-alternation-leak.rb
+    - name: Time strftime zone width overflow (ruby/ruby#19457)
+      runs: |
+        cat >/tmp/strftime-zone.rb <<'EOF'
+        require 'rbconfig/sizeof'
+        # An INT_MAX width on the %z family overflowed the buffer size check and
+        # wrote the padding out of bounds; upstream now fails with ERANGE.
+        t = Time.at(0, in: 0)
+        max = RbConfig::LIMITS["INT_MAX"]
+        ["%#{max}z", "%#{max}:z", "%#{max}::z", "%#{max}:::z"].each do |fmt|
+          begin
+            t.strftime(fmt)
+            abort "not rejected: #{fmt}"
+          rescue Errno::ERANGE
+            puts "ok: #{fmt} -> ERANGE"
+          end
+        end
+        EOF
+        ruby /tmp/strftime-zone.rb
+    - name: CP50220 encoder output buffer overflow (ruby/ruby#18661)
+      runs: |
+        cat >/tmp/cp50220.rb <<'EOF'
+        # The encoder declared max_output 5 but a held-back katakana flushed by
+        # the next character writes 9 bytes; this used to abort the process with
+        # "[BUG] probable buffer overflow" or corrupt the heap.
+        ec = Encoding::Converter.new("CP51932", "CP50220")
+        src = "\x8E\xB6\x8E\xE0".b
+        dst = "\0" * 64
+        r = ec.primitive_convert(src, dst, 0, 8)
+        abort "first step: #{r.inspect}, #{dst.bytesize} bytes" unless r == :destination_buffer_full && dst.bytesize == 8
+        r = ec.primitive_convert(src, dst, 8, 8)
+        abort "second step: #{r.inspect}" unless r == :finished
+        want = "\e$B\x25\x2B\e(I\x60\e(B".b
+        abort "wrong output: #{dst.b.inspect}" unless dst.b == want
+        puts "ok: split CP50220 output #{dst.b.inspect}"
+        out = ("x" + "\uFF76a" * 158).encode("CP50220")
+        puts "ok: String#encode produced #{out.bytesize} bytes"
+        EOF
+        ruby /tmp/cp50220.rb
+    - name: sprintf %c width overflow (ruby/ruby#17221)
+      runs: |
+        cat >/tmp/sprintf-width.rb <<'EOF'
+        require 'rbconfig/sizeof'
+        # width + character length overflowed int and the result buffer was
+        # filled past its end; upstream now rejects the width.
+        max = RbConfig::LIMITS["INT_MAX"]
+        [["%*c", [max, 0x80]], ["%#{max}c", [233]], ["%-#{max}c", [233]]].each do |fmt, args|
+          begin
+            format(fmt, *args)
+            abort "not rejected: #{fmt}"
+          rescue ArgumentError => e
+            abort "wrong error for #{fmt}: #{e.message}" unless e.message =~ /width too big/
+            puts "ok: #{fmt} -> #{e.message}"
+          end
+        end
+        EOF
+        ruby /tmp/sprintf-width.rb
+    - name: Ractor::Port cannot be allocated uninitialized (ruby/ruby#18092)
+      runs: |
+        cat >/tmp/ractor-port.rb <<'EOF'
+        # Ractor::Port.allocate used to leave the owner Ractor NULL, and the
+        # methods dereferenced it and segfaulted. 4.1 undefines the allocator
+        # (ruby/ruby 491835f327), so such a port cannot be made at all.
+        begin
+          Ractor::Port.allocate
+          abort "Ractor::Port.allocate not rejected"
+        rescue TypeError => e
+          abort "wrong message: #{e.message}" unless e.message =~ /allocator undefined/
+          puts "ok: Ractor::Port.allocate -> #{e.message}"
+        end
+        port = Ractor::Port.new
+        port << 1
+        abort "port does not work" unless port.receive == 1
+        puts "ok: Ractor::Port.new works"
+        EOF
+        ruby /tmp/ractor-port.rb
+    - name: Bundled json default gem is 3.2.0 or later with the on_load and 2.19.x fixes
+      runs: |
+        cat >/tmp/json-default-gem.rb <<'EOF'
+        require 'rbconfig'
+        # Load the interpreter's own copy, not whatever json gem is installed.
+        require File.join(RbConfig::CONFIG["rubylibdir"], "json")
+        abort "json #{JSON::VERSION} loaded from #{$LOADED_FEATURES.grep(/json\.rb/).first}" unless Gem::Version.new(JSON::VERSION) >= Gem::Version.new("3.2.0")
+        puts "ok: json #{JSON::VERSION}"
+        # ruby/json#1084: a non-Proc on_load used to be called as one and crash
+        [-> { JSON::Coder.new(on_load: 42).load("[1]") },
+         -> { JSON.parse("[1]", on_load: "x") }].each do |blk|
+          begin
+            blk.call
+            abort "on_load not rejected"
+          rescue TypeError => e
+            puts "ok: on_load -> #{e.message}"
+          end
+        end
+        # ruby/json#948 and 2.19.6: negative and huge depths used to overflow
+        # the indentation size
+        begin
+          JSON.generate({"a" => 1}, depth: -1)
+          abort "negative depth not rejected"
+        rescue ArgumentError => e
+          puts "ok: depth -1 -> #{e.message}"
+        end
+        begin
+          JSON.generate([[1]], indent: " " * 5, array_nl: "\n", depth: 3_689_348_814_741_910_324, max_nesting: 0)
+          abort "huge depth not rejected"
+        rescue RangeError, ArgumentError => e
+          puts "ok: huge depth -> #{e.class}"
+        end
+        # 2.19.7: a depth whose indentation size still fits in size_t wrapped
+        # the buffer growth and wrote past the stack buffer. json 3.2.0 reads
+        # depth as a C int, so it rejects this one with a RangeError.
+        begin
+          JSON.generate([[1]], indent: "  ", array_nl: "\n", depth: 2**62, max_nesting: 0)
+          abort "depth 2**62 not rejected"
+        rescue RangeError, ArgumentError => e
+          puts "ok: depth 2**62 -> #{e.message}"
+        end
+        # CVE-2026-54696 (2.19.9): JSON.dump into an IO grew the stack buffer to
+        # the 16383-byte IO buffer without counting what it already held, then
+        # wrote past it. Under jemalloc the overrun is silent, so check for it
+        # directly: it surfaces as one write larger than the buffer.
+        sink = Object.new
+        def sink.chunks = (@chunks ||= [])
+        def sink.write(s) = (chunks << s.bytesize; s.bytesize)
+        def sink.flush = self
+        JSON.dump(["a" * 490, "b" * 16_000], sink)
+        abort "JSON.dump overran its IO buffer: wrote #{sink.chunks.max} bytes at once" if sink.chunks.max > 16_383
+        puts "ok: JSON.dump IO chunks #{sink.chunks.inspect}"
+        # 2.19.7: the parser read straight from the caller's string, so a
+        # callback that rewrote it changed the rest of the parse. The float sits
+        # in a nested array so its callback runs before the rest is scanned.
+        source = "[[2.5]," + ("1," * 200) + "1]"
+        mutator = Class.new { define_method(:initialize) { |_| source.tr!("1", "0") } }
+        rest = JSON.parse(source, decimal_class: mutator).drop(1)
+        abort "parse followed a mutated source: #{rest.tally.inspect}" unless rest == [1] * 201
+        puts "ok: parse unaffected by source mutation"
+        EOF
+        ruby /tmp/json-default-gem.rb
+    - uses: test/tw/help-check
+      with:
+        bins: |
+          gem
+          irb
+          rake
+          rdbg
+          rdoc
+          ri
+          ruby

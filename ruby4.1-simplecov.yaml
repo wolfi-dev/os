@@ -1,0 +1,159 @@
+package:
+  name: ruby4.1-simplecov
+  version: "1.4.0"
+  epoch: 0
+  description: Code coverage analysis tool for Ruby with a configuration DSL, automatic merging of coverage across test suites, built-in HTML and JSON formatters, and a simplecov CLI
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - busybox # xdg-open is a shell script
+      - git # names the commit in a report, and finds the lines that a change touched
+      - ruby-${{vars.rubyMM}}
+      - xdg-utils # xdg-open shows a report in the browser
+
+environment:
+  contents:
+    packages:
+      - busybox
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: simplecov
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/simplecov-ruby/simplecov
+      tag: v${{package.version}}
+      expected-commit: 813783ef3d9a13f5772a1e143cb9b79dd88c6239
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+    - uses: test/tw/ver-check
+      with:
+        bins: simplecov
+        version-flag: --version
+    - uses: test/tw/help-check
+      with:
+        bins: simplecov
+        help-flag: help
+    - name: Measure line coverage of a Ruby file
+      runs: |
+        mkdir -p /tmp/proj/lib
+        cd /tmp/proj || exit 1
+        # unused is never called, so line 5 is the only missed line out of 4 relevant ones.
+        cat > lib/calc.rb <<'EOF'
+        def add(a, b)
+          a + b
+        end
+        def unused
+          puts "never"
+        end
+        EOF
+        cat > run.rb <<'EOF'
+        require 'simplecov'
+        SimpleCov.start do
+          add_group 'Library', 'lib'
+        end
+        require_relative 'lib/calc'
+        raise 'add returned wrong value' unless add(1, 2) == 3
+        result = SimpleCov.result
+        file = result.files.find { |f| f.filename.end_with?('/lib/calc.rb') }
+        raise 'lib/calc.rb was not tracked' unless file
+        covered = file.covered_lines.map(&:line_number)
+        missed = file.missed_lines.map(&:line_number)
+        puts "covered=#{covered.inspect} missed=#{missed.inspect}"
+        raise "unexpected covered lines #{covered.inspect}" unless covered == [1, 2, 4]
+        raise "unexpected missed lines #{missed.inspect}" unless missed == [5]
+        group = result.groups['Library']
+        raise 'Library group missing calc.rb' unless group && group.map(&:filename).any? { |n| n.end_with?('/lib/calc.rb') }
+        puts 'simplecov line coverage OK'
+        EOF
+        ruby run.rb 2>&1 | tee out.txt
+        grep -F 'simplecov line coverage OK' out.txt
+        # The at_exit hook installed by SimpleCov.start writes the report under coverage_dir.
+        test -d coverage
+        test -n "$(ls -A coverage)"
+        # The same numbers, read back from that report by the command.
+        simplecov coverage lib/calc.rb > coverage.txt
+        grep -F '75.00% (3 / 4)' coverage.txt
+        simplecov uncovered --missing > uncovered.txt
+        grep -E '75\.00% +3/4 +lib/calc\.rb +missing 5$' uncovered.txt
+        rc=0
+        simplecov coverage lib/none.rb 2> error.txt || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'no entry for lib/none.rb' error.txt
+    - name: Open a report in the browser
+      runs: |
+        mkdir report
+        echo '<p>covered</p>' > report/index.html
+        cat <<'EOF' > browser
+        #!/bin/sh
+        echo "$1" > opened.txt
+        EOF
+        chmod +x browser
+        BROWSER=$PWD/browser simplecov open --report report/index.html
+        grep -Fx report/index.html opened.txt
+
+        rm opened.txt
+        rc=0
+        BROWSER=$PWD/browser simplecov open --report report/none.html 2> error.txt || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'report/none.html not found' error.txt
+        [ ! -e opened.txt ]
+        rc=0
+        BROWSER=$PWD/nosuch simplecov open --report report/index.html || rc=$?
+        [ "$rc" -eq 1 ]
+    - name: Report the coverage of the lines that a change touched
+      runs: |
+        mkdir -p changed/lib
+        cd changed
+        git init -q -b main
+        printf 'def add(a, b)\n  a + b\nend\n' > lib/calc.rb
+        git add lib/calc.rb
+        git -c user.name=Test -c user.email=test@example.com commit -q -m first
+        printf 'def unused\n  puts "never"\nend\n' >> lib/calc.rb
+        cat > run.rb <<'EOF'
+        require 'simplecov'
+        SimpleCov.start
+        require_relative 'lib/calc'
+        raise 'add returned wrong value' unless add(1, 2) == 3
+        EOF
+        ruby run.rb
+
+        # Line 2 of the file is covered, but it is not part of the change.
+        simplecov patch --base main > patch.txt
+        grep -E ' 50\.00% \(1/2\) lines +lib/calc\.rb +missing 5$' patch.txt
+        commit=$(git rev-parse HEAD)
+        grep -F "\"commit\": \"$commit\"" coverage/coverage.json
+        rc=0
+        simplecov patch --base nosuch 2> error.txt || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'could not run `git diff` against "nosuch"' error.txt
+
+update:
+  enabled: true
+  github:
+    identifier: simplecov-ruby/simplecov
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

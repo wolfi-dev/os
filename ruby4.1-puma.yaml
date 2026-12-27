@@ -1,0 +1,178 @@
+# Generated from https://github.com/puma/puma
+package:
+  name: ruby4.1-puma
+  version: "8.2.1"
+  epoch: 0
+  description: Puma is a simple, fast, threaded, and highly parallel HTTP 1.1 server for Ruby/Rack applications. Puma is intended for use in both development and production environments. It's great for highly parallel Ruby implementations such as Rubinius and JRuby as well as as providing process worker support to support CRuby well.
+  copyright:
+    - license: BSD-3-Clause
+    - license: MIT
+      paths:
+        - "*/lib/puma/sd_notify.rb"
+  dependencies:
+    runtime:
+      - ca-certificates-bundle # pumactl verifies an ssl:// control server
+      - ruby${{vars.rubyMM}}-nio4r
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 1Gi
+  test-resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - openssl-${{vars.openssl-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 910f69f2cc9476fe75e948db4cb5fb7c3fbb8cc9
+      repository: https://github.com/puma/puma
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: puma
+  glibc-version: "2.44"
+  openssl-version: "4.0"
+
+update:
+  enabled: true
+  github:
+    identifier: puma/puma
+    strip-prefix: v
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - curl
+        - jq
+        - openssl
+        - wait-for-it
+  pipeline:
+    - uses: test/tw/gem-check
+    - uses: test/tw/ver-check
+      with:
+        bins: |
+          puma
+          pumactl
+    - uses: test/tw/help-check
+      with:
+        bins: puma
+        expect-contains: bind workers
+    - uses: test/tw/help-check
+      with:
+        bins: pumactl
+        expect-contains: control-url state
+    - name: Serve an application over HTTP and HTTPS and answer pumactl
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          mkdir -p /tmp/tls
+          cd /tmp/tls
+          # ca signs the certificate of the server, other signs nothing.
+          for ca in ca other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+          done
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+          cat <<'EOF' > /tmp/config.ru
+          run ->(env) { [200, { "content-type" => "text/plain" }, ["#{env["rack.url_scheme"]} #{env["PATH_INFO"]}"]] }
+          EOF
+          cat <<'EOF' > /tmp/puma.rb
+          pidfile "/tmp/puma.pid"
+          bind "tcp://127.0.0.1:9292"
+          ssl_bind "127.0.0.1", 9443, cert: "/tmp/tls/server.crt", key: "/tmp/tls/server.key"
+          activate_control_app "ssl://127.0.0.1:9293?cert=/tmp/tls/server.crt&key=/tmp/tls/server.key", auth_token: "test"
+          EOF
+        start: /usr/bin/puma --config /tmp/puma.rb /tmp/config.ru
+        expected_output: |
+          Puma starting in single mode
+          Listening on http://127.0.0.1:
+          Listening on ssl://127.0.0.1:
+          Starting control server on ssl://127.0.0.1:
+          Use Ctrl-C to stop
+        # The defaults that a Ruby program can print, and how Ruby and Puma report an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Address already in use
+          Error:
+          Error)
+        post: |
+          for port in 9292 9293 9443; do
+            wait-for-it 127.0.0.1:$port -t 10
+          done
+          body=$(curl -fsS --max-time 10 http://127.0.0.1:9292/greeting)
+          [ "$body" = "http /greeting" ]
+          body=$(curl -fsS --max-time 10 --cacert /tmp/tls/ca.crt https://127.0.0.1:9443/greeting)
+          [ "$body" = "https /greeting" ]
+          # Status 60 of curl: the certificate of the server could not be verified.
+          rc=0
+          curl -sS --max-time 10 --cacert /tmp/tls/other.crt https://127.0.0.1:9443/greeting || rc=$?
+          [ "$rc" -eq 60 ]
+
+          # The control server refuses a request without its token.
+          code=$(curl -sS --max-time 10 --cacert /tmp/tls/ca.crt -o /tmp/denied -w '%{http_code}' https://127.0.0.1:9293/stats)
+          [ "$code" = 403 ]
+          grep -Fx "Invalid auth token" /tmp/denied
+
+          stats() {
+            timeout 10 pumactl --control-url ssl://127.0.0.1:9293 "$@" stats
+          }
+          rc=0
+          stats --control-ca-file /tmp/tls/ca.crt --control-token wrong > /tmp/wrong 2>&1 || rc=$?
+          [ "$rc" -eq 1 ]
+          grep -F "wrong auth token" /tmp/wrong
+          rc=0
+          stats --control-ca-file /tmp/tls/other.crt --control-token test > /tmp/untrusted 2>&1 || rc=$?
+          [ "$rc" -eq 1 ]
+          grep -F "certificate verify failed" /tmp/untrusted
+          rc=0
+          stats --control-token test > /tmp/untrusted 2>&1 || rc=$?
+          [ "$rc" -eq 1 ]
+          grep -F "certificate verify failed" /tmp/untrusted
+          stats --control-ca-file /tmp/tls/ca.crt --control-token test > /tmp/stats
+          # The two requests that the application answered.
+          tail -n 1 /tmp/stats | jq -e '.requests_count == 2'
+
+          # error_strings are looked for before post runs, so read the log again.
+          # The only errors it may hold are the clients that did not trust the certificate.
+          log=$(readlink "/proc/$(cat /tmp/puma.pid)/fd/1")
+          grep -F "Use Ctrl-C to stop" "$log"
+          if grep -v "alert unknown ca" "$log" | grep -E "ERROR|FAIL|FATAL|Error[:)]"; then
+            echo "puma logged an error while it served the requests"
+            exit 1
+          fi
+    - uses: test/tw/ldd-check
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

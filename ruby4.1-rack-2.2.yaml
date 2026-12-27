@@ -1,0 +1,138 @@
+package:
+  name: ruby4.1-rack-2.2
+  version: 2.2.26
+  epoch: 0
+  description: Rack provides a minimal, modular and adaptable interface for developing web applications in Ruby
+  copyright:
+    - license: MIT
+    - license: BSD-3-Clause
+      paths:
+        - "*/lib/rack/show_exceptions.rb" # the page comes from Django
+        - "*/lib/rack/show_status.rb" # the page comes from Django
+  dependencies:
+    provides:
+      - ruby${{vars.rubyMM}}-rack=${{package.full-version}}
+  resources:
+    cpu: "1"
+    memory: 4Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/rack/rack
+      tag: v${{package.version}}
+      expected-commit: 320778d0cdd17d8791d986626e2d09084d32c84d
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: rack
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: rack/rack
+    strip-prefix: v
+    tag-filter-prefix: v2.2.
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - curl
+        - ruby${{vars.rubyMM}}-puma
+        - wait-for-it
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        package: rack
+    - uses: test/tw/ver-check
+      with:
+        bins: rackup
+    - uses: test/tw/help-check
+      with:
+        bins: rackup
+        expect-contains: SERVER PORT
+    - name: Route a request through an application
+      runs: |
+        ruby <<'EOF'
+        gem 'rack', '< 3'
+        require 'rack'
+        raise "loaded rack #{Rack.release}" unless Rack.release == "${{package.version}}"
+
+        app = Rack::Builder.new do
+          use Rack::ContentLength
+          map '/greeting' do
+            run ->(env) { [200, { 'Content-Type' => 'text/plain' }, ["Hello #{Rack::Request.new(env).params['name']}"]] }
+          end
+        end.to_app
+
+        # Not through Rack::MockRequest#get: its response can add the Content-Length itself.
+        status, headers, body = app.call(Rack::MockRequest.env_for('/greeting?name=Wolfi'))
+        found = [status, headers['Content-Length'], body.to_enum.to_a.join]
+        raise "response: #{found.inspect}" unless found == [200, '11', 'Hello Wolfi']
+        status = Rack::MockRequest.new(app).get('/missing').status
+        raise "status of an unknown path: #{status}" unless status == 404
+        EOF
+    - name: Serve an application with rackup
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          cat <<'EOF' > /tmp/config.ru
+          raise "loaded rack #{Rack.release}" unless Rack.release == "${{package.version}}"
+          run ->(env) { [200, { "Content-Type" => "text/plain" }, ["path #{env["PATH_INFO"]}"]] }
+          EOF
+        start: /usr/bin/rackup --server puma --host 127.0.0.1 --port 9292 --pid /tmp/rackup.pid /tmp/config.ru
+        expected_output: |
+          Puma starting in single mode
+          Listening on http://127.0.0.1:
+          Use Ctrl-C to stop
+        # The defaults that a Ruby program can print, and how Ruby and Puma report an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Address already in use
+          Error:
+          Error)
+        post: |
+          wait-for-it 127.0.0.1:9292 -t 10
+          body=$(curl -fsS --max-time 10 http://127.0.0.1:9292/greeting)
+          [ "$body" = "path /greeting" ]
+
+          # error_strings are looked for before post runs, so read the log again.
+          log=$(readlink "/proc/$(cat /tmp/rackup.pid)/fd/1")
+          grep -F "Use Ctrl-C to stop" "$log"
+          if grep -E "ERROR|FAIL|FATAL|Error[:)]" "$log"; then
+            echo "the server logged an error while it served the request"
+            exit 1
+          fi
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

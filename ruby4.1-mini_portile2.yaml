@@ -1,0 +1,259 @@
+package:
+  name: ruby4.1-mini_portile2
+  version: "2.8.9"
+  epoch: 0
+  description: Simple autoconf and cmake builder for developers
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - build-base
+      - busybox # tar and xzcat
+      - ca-certificates-bundle
+      - cmake
+      - gpg # checks the signature of a download
+      - gpg-agent # gpg needs it to drop the key afterwards
+      - patch # applies the patch files of a recipe
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 6Gi
+  test-resources:
+    cpu: "1"
+    memory: 3Gi
+
+environment:
+  contents:
+    packages:
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: mini_portile2
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/flavorjones/mini_portile
+      tag: v${{package.version}}
+      expected-commit: ef35d0b05d8ebf6975385c46f6c693466a4d4840
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+test:
+  environment:
+    contents:
+      packages:
+        - build-base
+        - cmake
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Test a configure and make recipe with a patch
+      runs: |
+        mkdir -p hello-1.0
+        cat > hello-1.0/hello.c <<'EOT'
+        int hello(void) { return 42; }
+        EOT
+        cat > hello-1.0/configure <<'EOT'
+        #!/bin/sh
+        for arg in "$@"; do
+          case "$arg" in --prefix=*) prefix="${arg#--prefix=}" ;; esac
+        done
+        printf 'PREFIX = %s\n' "$prefix" > Makefile
+        cat Makefile.in >> Makefile
+        EOT
+        chmod +x hello-1.0/configure
+        cat > hello-1.0/Makefile.in <<'EOT'
+        libhello.a: hello.o ; $(AR) rcs $@ $<
+        install: libhello.a ; mkdir -p $(PREFIX)/lib && cp libhello.a $(PREFIX)/lib/
+        EOT
+        tar czf hello-1.0.tar.gz hello-1.0
+        cat > answer.patch <<'EOT'
+        --- a/hello.c
+        +++ b/hello.c
+        @@ -1 +1 @@
+        -int hello(void) { return 42; }
+        +int hello(void) { return 43; }
+        EOT
+        sed 's/42/44/' answer.patch > broken.patch
+        cat > main.c <<'EOT'
+        #include <stdio.h>
+        int hello(void);
+        int main(void) { printf("%d\n", hello()); return 0; }
+        EOT
+
+        cat > test.rb <<'EOT'
+        require "digest"
+        require "mini_portile2"
+
+        archive = File.expand_path("hello-1.0.tar.gz")
+        recipe = MiniPortile.new("hello", "1.0")
+        recipe.files << { url: "file://#{archive}", sha256: Digest::SHA256.file(archive).hexdigest }
+        recipe.patch_files << File.expand_path("answer.patch")
+        recipe.cook
+        recipe.activate
+        raise "libhello.a was not installed" unless File.file?(File.join(recipe.path, "lib", "libhello.a"))
+        raise "LIBRARY_PATH: #{ENV["LIBRARY_PATH"]}" unless ENV["LIBRARY_PATH"].include?(recipe.lib_path)
+        raise "the program was not linked" unless system("cc", "-o", "main", "main.c", "-lhello")
+        answer = IO.popen("./main", &:read)
+        raise "the patched library answers #{answer.inspect}" unless answer == "43\n"
+
+        broken = MiniPortile.new("broken", "1.0")
+        broken.files << { url: "file://#{archive}", sha256: Digest::SHA256.file(archive).hexdigest }
+        broken.patch_files << File.expand_path("broken.patch")
+        begin
+          broken.cook
+        rescue RuntimeError => e
+          error = e.message
+        end
+        raise "a patch that does not fit: #{error.inspect}" unless error == "Failed to complete patch task"
+        error = nil
+
+        tampered = MiniPortile.new("tampered", "1.0")
+        tampered.files << { url: "file://#{archive}", sha256: "0" * 64 }
+        begin
+          tampered.download
+        rescue RuntimeError => e
+          error = e.message
+        end
+        raise "a wrong checksum: #{error.inspect}" unless error.to_s.include?("has wrong hash: expected: #{"0" * 64}")
+        EOT
+
+        ruby test.rb
+    - name: Test CMake recipe
+      runs: |
+        mkdir -p greet-1.0
+        cat > greet-1.0/greet.c <<'EOT'
+        int greet(void) { return 7; }
+        EOT
+        cat > greet-1.0/CMakeLists.txt <<'EOT'
+        cmake_minimum_required(VERSION 3.10)
+        project(greet C)
+        add_library(greet STATIC greet.c)
+        install(TARGETS greet ARCHIVE DESTINATION lib)
+        EOT
+        tar czf greet-1.0.tar.gz greet-1.0
+
+        cat > test.rb <<'EOT'
+        require "digest"
+        require "mini_portile2"
+
+        archive = File.expand_path("greet-1.0.tar.gz")
+        recipe = MiniPortileCMake.new("greet", "1.0")
+        recipe.files << { url: "file://#{archive}", sha256: Digest::SHA256.file(archive).hexdigest }
+        recipe.cook
+        recipe.activate
+        raise "libgreet.a was not installed" unless File.file?(File.join(recipe.path, "lib", "libgreet.a"))
+        EOT
+
+        ruby test.rb
+    - name: Check the signature of a download
+      runs: |
+        export GNUPGHOME=$PWD/signer
+        mkdir -m 700 "$GNUPGHOME"
+        gpg --batch --quiet --passphrase '' --quick-generate-key signer@example.com default default never
+        gpg --armor --export signer@example.com > signer.asc
+        echo 'as it was signed' > good.tar
+        gpg --batch --armor --detach-sign good.tar
+        cp good.tar.asc changed.tar.asc
+        echo 'changed later' > changed.tar
+
+        export GNUPGHOME=$PWD/checker
+        mkdir -m 700 "$GNUPGHOME"
+        ruby <<'EOF'
+        require 'mini_portile2'
+        require 'stringio'
+
+        check = lambda do |name|
+          recipe = MiniPortile.new(name, '1.0', logger: StringIO.new)
+          recipe.files << { url: "file://#{Dir.pwd}/#{name}.tar", gpg: { key: File.read('signer.asc') } }
+          recipe.download
+        end
+        check.call('good')
+        begin
+          check.call('changed')
+        rescue RuntimeError => e
+          error = e.message
+        end
+        raise "a changed file: #{error.inspect}" unless error.to_s.include?('BAD signature from "signer@example.com"')
+        EOF
+    - name: Download only from a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'mini_portile2'
+        require 'stringio'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        download = lambda do |name, ca_file|
+          log = StringIO.new
+          recipe = MiniPortile.new(name, '1.0', logger: log)
+          recipe.files << { url: "#{url}/#{name}.tar", sha256: Digest::SHA256.hexdigest('hello') }
+          ENV['SSL_CERT_FILE'] = ca_file
+          begin
+            recipe.download
+          rescue Errno::ENOENT
+            # After a failed download, the checksum is asked of a file that is not there.
+          end
+          [recipe.downloaded?, log.string]
+        end
+
+        downloaded, log = download.call('trusted', 'ca.crt')
+        raise "no download from a trusted server: #{log}" unless downloaded
+        downloaded, log = download.call('untrusted', 'other.crt')
+        raise "downloaded from an unknown CA: #{log}" if downloaded || !log.include?('certificate verify failed')
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted.tar']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: flavorjones/mini_portile
+    strip-prefix: v
+    tag-filter-prefix: v2.
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

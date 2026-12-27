@@ -1,0 +1,207 @@
+package:
+  name: ruby4.1-rest-client
+  version: 2.1.0
+  epoch: 0
+  description: Simple HTTP and REST client for Ruby, inspired by microframework syntax for specifying actions.
+  copyright:
+    - license: MIT
+    - license: Apache-2.0
+      paths:
+        - "*/lib/restclient/windows/root_certs.rb" # comes from Puppet
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-http-accept
+      - ruby${{vars.rubyMM}}-http-cookie
+      - ruby${{vars.rubyMM}}-mime-types
+      - ruby${{vars.rubyMM}}-netrc
+  resources:
+    cpu: "1"
+    memory: 3Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: rest-client
+  glibc-version: "2.44"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: cf3e5a115bcdb8f3344aeac0e45b44d67fac1a42
+      repository: https://github.com/rest-client/rest-client
+      tag: v${{package.version}}
+
+  # We build the latest version of http-accept, which is >= 2.2.1.
+  - uses: sed
+    with:
+      path: ${{vars.gem}}.gemspec
+      pattern: add_dependency\('http-accept', '>= 1\.7\.0', '< 2\.0'\)
+      replacement: add_dependency('http-accept', '>= 1.7.0')
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: restclient
+    - name: GET from a local server
+      runs: |
+        cat <<'EOF' > /tmp/test.rb
+        require 'socket'
+        require 'rest-client'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        request = []
+        thread = Thread.new do
+          client = server.accept
+          while (line = client.gets) && line != "\r\n"
+            request << line.chomp
+          end
+          client.write "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n" \
+                       "Set-Cookie: session=abc; path=/\r\nConnection: close\r\n\r\nhello"
+          client.close
+        end
+
+        url = "http://127.0.0.1:#{server.addr[1]}/greeting"
+        response = RestClient::Request.execute(
+          method: :get, url: url, timeout: 10, headers: { accept: :json, params: { name: 'wolfi' } }
+        )
+        raise "the server did not finish within 10 seconds" unless thread.join(10)
+
+        raise "request line: #{request.first.inspect}" unless request.first == 'GET /greeting?name=wolfi HTTP/1.1'
+        raise "request headers: #{request.inspect}" unless request.include?('Accept: application/json')
+        raise "status: #{response.code}" unless response.code == 200
+        raise "body: #{response.body.inspect}" unless response.body == 'hello'
+        raise "cookies: #{response.cookies.inspect}" unless response.cookies == { 'session' => 'abc' }
+        EOF
+        ruby /tmp/test.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'rest-client'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        response = RestClient::Request.execute(method: :get, url: "#{url}/trusted", ssl_ca_file: 'ca.crt', timeout: 10)
+        raise "body over TLS: #{response.body.inspect}" unless response.body == 'hello'
+
+        [{ ssl_ca_file: 'other.crt' }, {}].each do |options|
+          error = nil
+          begin
+            RestClient::Request.execute(method: :get, url: "#{url}/untrusted", timeout: 10, **options)
+          rescue RestClient::SSLCertificateNotVerified => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{options}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+    - name: Send requests with the restclient command
+      runs: |
+        cat <<'EOF' > command.rb
+        require 'open3'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        requests = []
+        Thread.new do
+          loop do
+            client = server.accept
+            verb, path = client.gets.split
+            length = 0
+            while (line = client.gets) && line != "\r\n"
+              length = line.split.last.to_i if line.downcase.start_with?('content-length:')
+            end
+            requests << [verb, path, client.read(length)]
+            status = path == '/missing' ? '404 Not Found' : '200 OK'
+            client.write "HTTP/1.1 #{status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nreply"
+          ensure
+            client&.close
+          end
+        end
+
+        run = lambda do |*arguments, input: ''|
+          output, status = Open3.capture2e('timeout', '10', 'restclient', *arguments, stdin_data: input)
+          [status.exitstatus, output]
+        end
+        url = "http://127.0.0.1:#{server.addr[1]}"
+
+        found = run.call('get', "#{url}/greeting")
+        raise "get: #{found.inspect}" unless found == [0, "reply\n"]
+        found = run.call('put', "#{url}/item", input: 'new text')
+        raise "put: #{found.inspect}" unless found == [0, "reply\n"]
+        status, output = run.call('get', "#{url}/missing")
+        raise "a 404: #{status} #{output}" unless status == 1 && output.include?('404 Not Found')
+        status, output = run.call('get', 'nowhere://host')
+        raise "an unknown scheme: #{status} #{output}" unless status == 1 && output.include?('invalid url')
+
+        expected = [['GET', '/greeting', ''], ['PUT', '/item', 'new text'], ['GET', '/missing', '']]
+        raise "requests: #{requests.inspect}" unless requests == expected
+        EOF
+        ruby command.rb
+
+update:
+  enabled: true
+  github:
+    identifier: rest-client/rest-client
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

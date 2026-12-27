@@ -1,0 +1,169 @@
+# Generated from https://github.com/excon/excon
+package:
+  name: ruby4.1-excon
+  version: "1.25.0"
+  epoch: 0
+  description: EXtended http(s) CONnections
+  copyright:
+    - license: MIT
+    - license: MPL-2.0
+      paths:
+        - "*/data/cacert.pem" # Mozilla's list of CA certificates
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+  resources:
+    cpu: "1"
+    memory: 1Gi
+  test-resources:
+    cpu: "1"
+    memory: 3Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/excon/excon
+      expected-commit: b48a429244d48f26b22a5c9da292ad9e575816be
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: excon
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: GET from a local server
+      runs: |
+        cat <<'EOF' > /tmp/test.rb
+        require 'socket'
+        require 'excon'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        requests = []
+        thread = Thread.new do
+          2.times do
+            client = server.accept
+            request = []
+            while (line = client.gets) && line != "\r\n"
+              request << line.chomp
+            end
+            requests << request
+            if request.first.include?('/greeting')
+              client.write "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            else
+              client.write "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            end
+            client.close
+          end
+        end
+
+        connection = Excon.new("http://127.0.0.1:#{server.addr[1]}", connect_timeout: 10, read_timeout: 10)
+        response = connection.get(path: '/greeting', query: { name: 'wolfi' }, headers: { 'Accept' => 'text/plain' })
+        raise "status: #{response.status}" unless response.status == 200
+        raise "body: #{response.body.inspect}" unless response.body == 'hello'
+        raise "headers: #{response.headers.inspect}" unless response.headers['content-type'] == 'text/plain'
+
+        begin
+          connection.get(path: '/missing', expects: 200)
+        rescue Excon::Error::NotFound => e
+          error = e
+        end
+        raise "a 404 passed as the expected 200" unless error
+
+        raise "the server did not finish within 10 seconds" unless thread.join(10)
+        lines = requests.map(&:first)
+        raise "request lines: #{lines.inspect}" unless lines == ['GET /greeting?name=wolfi HTTP/1.1', 'GET /missing HTTP/1.1']
+        raise "request headers: #{requests.first.inspect}" unless requests.first.include?('Accept: text/plain')
+        EOF
+        ruby /tmp/test.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'excon'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        limits = { connect_timeout: 10, read_timeout: 10 }
+        response = Excon.get("#{url}/trusted", ssl_ca_file: 'ca.crt', **limits)
+        raise "body over TLS: #{response.body.inspect}" unless response.body == 'hello'
+
+        [{ ssl_ca_file: 'other.crt' }, {}].each do |options|
+          error = nil
+          begin
+            Excon.get("#{url}/untrusted", **options, **limits)
+          rescue Excon::Error::Certificate => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{options}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: excon/excon
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

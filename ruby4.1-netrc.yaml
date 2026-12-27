@@ -1,0 +1,122 @@
+package:
+  name: ruby4.1-netrc
+  version: 0.11.0
+  epoch: 0
+  description: This library can read and update netrc files, preserving formatting including comments and whitespace.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      # A file whose name ends in .gpg is read and written through gpg, which needs its agent.
+      - gpg
+      - gpg-agent
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 6ce9be04800aae0df1b7d44ce195117485de8b6a
+      repository: https://github.com/heroku/netrc
+      tag: v${{package.version}}
+
+  # Without this, an encrypted file cannot be read when its path has a space in it or begins with a hyphen.
+  - uses: patch
+    with:
+      patches: gpg-path-as-one-argument.patch
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: netrc
+  glibc-version: "2.44"
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Read a file
+      runs: |
+        cat <<'EOF' > /tmp/.netrc
+        machine example.com
+        login netrc
+        password test
+        EOF
+        chmod 0600 /tmp/.netrc
+        cat <<'EOF' > /tmp/test.rb
+        require 'netrc'
+        n = Netrc.read("/tmp/.netrc")
+        user, pass = n["example.com"]
+        raise "login: #{user.inspect}" unless user == "netrc"
+        raise "password: #{pass.inspect}" unless pass == "test"
+        EOF
+        ruby /tmp/test.rb
+    - name: Read and change an encrypted file
+      runs: |
+        export GNUPGHOME=$PWD/gnupg
+        mkdir -m 700 "$GNUPGHOME"
+        gpg --batch --quiet --passphrase '' --quick-generate-key netrc@example.com default default never
+        printf 'machine example.com\n  login wolfi\n  password secret\n' > plain
+        gpg --batch --quiet --encrypt --recipient netrc@example.com --output netrc.gpg plain
+        cp netrc.gpg 'work profile.gpg'
+        cp netrc.gpg ./--work-profile.gpg
+        echo 'not encrypted' > broken.gpg
+        chmod 600 ./*.gpg
+
+        ruby <<'EOF'
+        require 'netrc'
+
+        netrc = Netrc.read('netrc.gpg')
+        raise "read: #{netrc['example.com'].inspect}" unless netrc['example.com'].to_a == %w[wolfi secret]
+        netrc['other.example'] = %w[another word]
+        netrc.save
+
+        raise 'the file was saved as plain text' unless File.read('netrc.gpg').start_with?('-----BEGIN PGP MESSAGE-----')
+        netrc = Netrc.read('netrc.gpg')
+        found = [netrc['example.com'].to_a, netrc['other.example'].to_a]
+        raise "read again: #{found.inspect}" unless found == [%w[wolfi secret], %w[another word]]
+
+        ['work profile.gpg', '--work-profile.gpg'].each do |path|
+          found = Netrc.read(path)['example.com'].to_a
+          raise "#{path}: #{found.inspect}" unless found == %w[wolfi secret]
+        end
+
+        begin
+          Netrc.read('broken.gpg')
+        rescue Netrc::Error => e
+          error = e.message
+        end
+        raise "a broken file: #{error.inspect}" unless error == 'Decrypting broken.gpg failed.'
+        EOF
+
+# heroku uses IP allow list for querying GitHub API
+update:
+  enabled: true
+  git:
+    strip-prefix: v
+    tag-filter-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

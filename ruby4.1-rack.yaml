@@ -1,0 +1,126 @@
+package:
+  name: ruby4.1-rack
+  version: "3.2.9"
+  epoch: 0
+  description: Rack provides a minimal, modular and adaptable interface for developing web applications in Ruby
+  copyright:
+    - license: MIT
+    - license: BSD-3-Clause
+      paths:
+        - "*/lib/rack/show_exceptions.rb" # the page comes from Django
+        - "*/lib/rack/show_status.rb" # the page comes from Django
+  resources:
+    cpu: "1"
+    memory: 4Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 52941a02842fd956e3c5532147116354a0240149
+      repository: https://github.com/rack/rack
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: rack
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - curl
+        - ruby${{vars.rubyMM}}-puma
+        - ruby${{vars.rubyMM}}-rackup
+        - wait-for-it
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Set the Content-Length of a response
+      runs: |
+        ruby <<'EOF'
+        gem 'rack', '= ${{package.version}}'
+        require 'rack'
+
+        # Without a server: Puma adds the header itself when the application did not.
+        app = Rack::Builder.new do
+          use Rack::ContentLength
+          run ->(env) { [200, { 'content-type' => 'text/plain' }, ["Hello #{Rack::Request.new(env).params['name']}"]] }
+        end.to_app
+        status, headers, body = app.call(Rack::MockRequest.env_for('/greeting?name=Wolfi'))
+        found = [status, headers['content-length'], body.to_a.join]
+        raise "response: #{found.inspect}" unless found == [200, '11', 'Hello Wolfi']
+        EOF
+    - name: Serve an application
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          cat <<'EOF' > /tmp/config.ru
+          raise "loaded rack #{Rack.release}" unless Rack.release == "${{package.version}}"
+          map "/greeting" do
+            run do |env|
+              [200, { "content-type" => "text/plain" }, ["Hello #{Rack::Request.new(env).params["name"]}"]]
+            end
+          end
+          EOF
+        start: /usr/bin/rackup --server puma --host 127.0.0.1 --port 9292 --pid /tmp/rackup.pid /tmp/config.ru
+        expected_output: |
+          Puma starting in single mode
+          Listening on http://127.0.0.1:
+          Use Ctrl-C to stop
+        # The defaults that a Ruby program can print, and how Ruby and Puma report an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Address already in use
+          Error:
+          Error)
+        post: |
+          wait-for-it 127.0.0.1:9292 -t 10
+          body=$(curl -fsS --max-time 10 "http://127.0.0.1:9292/greeting?name=Wolfi")
+          [ "$body" = "Hello Wolfi" ]
+          code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:9292/missing)
+          [ "$code" = 404 ]
+
+          # error_strings are looked for before post runs, so read the log again.
+          log=$(readlink "/proc/$(cat /tmp/rackup.pid)/fd/1")
+          grep -F "Use Ctrl-C to stop" "$log"
+          if grep -E "ERROR|FAIL|FATAL|Error[:)]" "$log"; then
+            echo "the server logged an error while it served the requests"
+            exit 1
+          fi
+
+update:
+  enabled: true
+  git:
+    strip-prefix: v
+  ignore-regex-patterns:
+    - ^test$
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

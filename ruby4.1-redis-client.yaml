@@ -1,0 +1,161 @@
+# Generated from https://github.com/redis-rb/redis-client
+package:
+  name: ruby4.1-redis-client
+  version: "0.32.0"
+  epoch: 0
+  description: Simple low-level client for Redis 6+
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-connection_pool
+  resources:
+    cpu: "1"
+    memory: 4Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: f26d0fdf7bf5f99add0448aa5e2d94069f58c6e0
+      repository: https://github.com/redis-rb/redis-client
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: redis-client
+  glibc-version: "2.44"
+  # Valkey stream for the server that the test starts.
+  valkey-version: "9.2"
+
+update:
+  enabled: true
+  github:
+    identifier: redis-rb/redis-client
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-connection_pool
+        - valkey-${{vars.valkey-version}}
+        - valkey-${{vars.valkey-version}}-cli
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: redis-client
+    - name: Test configuration and url parsing
+      runs: |
+        ruby <<'EOF'
+        require 'redis-client'
+
+        config = RedisClient.config(host: "localhost", port: 6379, connect_timeout: 0.5)
+        raise "Invalid host" unless config.host == "localhost"
+        raise "Invalid port" unless config.port == 6379
+        raise "Invalid connect_timeout" unless config.connect_timeout == 0.5
+
+        url_config = RedisClient.config(url: "redis://127.0.0.1:6380/1")
+        raise "Invalid host from URL" unless url_config.host == "127.0.0.1"
+        raise "Invalid port from URL" unless url_config.port == 6380
+        raise "Invalid db from URL" unless url_config.db == 1
+        EOF
+    - name: Test commands against a server
+      uses: test/service/redis
+      with:
+        run: |
+          ruby <<'EOF'
+          require 'redis-client'
+
+          config = RedisClient.config(url: ENV.fetch('REDIS_URL'), timeout: 10)
+          client = config.new_client
+          raise "connected before the first command" if client.connected?
+          raise "SET" unless client.call('SET', 'key', 'value') == 'OK'
+          raise "GET" unless client.call('GET', 'key') == 'value'
+          raise "not connected after a command" unless client.connected?
+          replies = client.pipelined { |pipeline| pipeline.call('INCR', 'n'); pipeline.call('GET', 'n') }
+          raise "pipeline: #{replies.inspect}" unless replies == [1, '1']
+          client.call('HSET', 'hash', { 'a' => 1 })
+          hash = client.call('HGETALL', 'hash')
+          raise "HGETALL: #{hash.inspect}" unless hash == { 'a' => '1' }
+          begin
+            client.call('INCR', 'key')
+          rescue RedisClient::CommandError => e
+            message = e.message
+          end
+          raise "INCR of a word: #{message.inspect}" unless message.to_s.include?('not an integer')
+          client.close
+          raise "connected after close" if client.connected?
+
+          pool = config.new_pool(size: 2, timeout: 1)
+          raise "GET through a pool" unless pool.call('GET', 'key') == 'value'
+
+          # RESP2 has no type for a hash, so its reply is a flat list. RESP3 is the default.
+          { 2 => ['a', '1'], 3 => { 'a' => '1' } }.each do |protocol, expected|
+            client = RedisClient.config(url: ENV.fetch('REDIS_URL'), protocol: protocol, timeout: 10).new_client
+            info = client.call('CLIENT', 'INFO')
+            raise "protocol #{protocol}: #{info}" unless info.split.include?("resp=#{protocol}")
+            hash = client.call('HGETALL', 'hash')
+            raise "HGETALL with RESP#{protocol}: #{hash.inspect}" unless hash == expected
+            raise "GET with RESP#{protocol}" unless client.call('GET', 'key') == 'value'
+          end
+          EOF
+    - name: Trust only a server whose certificate the CA signed
+      uses: test/service/redis
+      with:
+        run: |
+          # ca signs the certificate of the server, other signs nothing.
+          for ca in ca other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+          done
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+          valkey-cli -p "$REDIS_PORT" config set tls-cert-file "$PWD/server.crt" tls-key-file "$PWD/server.key" \
+            tls-ca-cert-file "$PWD/ca.crt" tls-auth-clients no tls-port 16379
+          ruby <<'EOF'
+          require 'redis-client'
+
+          url = 'rediss://127.0.0.1:16379'
+          client = RedisClient.config(url: url, timeout: 10, ssl_params: { ca_file: 'ca.crt' }).new_client
+          raise "SET over TLS" unless client.call('SET', 'key', 'secret') == 'OK'
+          raise "GET over TLS" unless client.call('GET', 'key') == 'secret'
+
+          [{ ca_file: 'other.crt' }, {}].each do |ssl_params|
+            error = nil
+            begin
+              RedisClient.config(url: url, timeout: 10, ssl_params: ssl_params).new_client.call('GET', 'key')
+            rescue RedisClient::CannotConnectError => e
+              error = e
+            end
+            raise "an unknown CA was accepted with #{ssl_params}" unless error&.message.to_s.include?('certificate verify failed')
+          end
+          EOF

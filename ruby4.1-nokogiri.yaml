@@ -2,7 +2,7 @@
 package:
   name: ruby4.1-nokogiri
   version: "1.20.0"
-  epoch: 0
+  epoch: 1 # package it as a gem for one platform, without mini_portile2
   description: |
     Nokogiri makes it easy and painless to work with XML and HTML from Ruby.
   copyright:
@@ -20,9 +20,6 @@ package:
       paths:
         - "*/gumbo-parser/src/hashmap.c" # SipHash
         - "*/nokogiri.so"
-  dependencies:
-    runtime:
-      - ruby${{vars.rubyMM}}-mini_portile2
   resources:
     cpu: "1"
     memory: 5Gi
@@ -36,7 +33,7 @@ environment:
       - glibc-${{vars.glibc-version}}-dev
       - libxml2-dev
       - libxslt-dev
-      - ruby${{vars.rubyMM}}-mini_portile2
+      - ruby${{vars.rubyMM}}-mini_portile2 # builds the HTML5 parser
       - ruby-${{vars.rubyMM}}
       - ruby-${{vars.rubyMM}}-dev
       - zlib-dev
@@ -51,13 +48,24 @@ pipeline:
   # The gem that upstream publishes for CRuby has no jars. Only JRuby loads them.
   - runs: find lib/nokogiri/jruby -name '*.jar' -delete
 
+  # Upstream does the same to the compiled gems that it publishes: they carry their platform and do not depend on
+  # mini_portile2, which only the build uses. A gem without a platform has to keep that dependency. Otherwise Bundler
+  # refuses a frozen Gemfile.lock that names it.
+  - name: Make a gem for this platform
+    uses: sed
+    with:
+      path: nokogiri.gemspec
+      pattern: spec\.add_runtime_dependency\("mini_portile2".*
+      replacement: spec.platform = "${{build.arch}}-linux-gnu"
+
   - uses: ruby/build
     with:
       gem: ${{vars.gem}}
 
   - uses: ruby/install
     with:
-      gem: ${{vars.gem}}
+      # The file name ends with the platform.
+      gem-file: ${{vars.gem}}-${{package.version}}-${{build.arch}}-linux-gnu.gem
       # Without this, the build downloads libxml2 and libxslt and links them in.
       opts: -- --use-system-libraries
       version: ${{package.version}}
@@ -65,7 +73,7 @@ pipeline:
   - uses: ruby/clean
 
   # The HTML5 parser is linked into the extension. Nothing uses the static library that this left behind.
-  - runs: rm -r "${{targets.destdir}}/usr/lib/ruby/gems/${{vars.rubyMM}}.0/gems/${{vars.gem}}-${{package.version}}/ext/nokogiri/ports"
+  - runs: rm -r "${{targets.destdir}}/usr/lib/ruby/gems/${{vars.rubyMM}}.0/gems/${{vars.gem}}-${{package.version}}-${{build.arch}}-linux-gnu/ext/nokogiri/ports"
 
 update:
   enabled: true
@@ -80,6 +88,10 @@ vars:
   glibc-version: "2.44"
 
 test:
+  environment:
+    contents:
+      packages:
+        - ruby${{vars.rubyMM}}-bundler
   pipeline:
     - uses: test/tw/gem-check
       with:
@@ -164,6 +176,47 @@ test:
         test -f "$gem_dir/lib/nokogiri/jruby/dependencies.rb"
         found=$(find "$gem_dir" -name '*.jar' -o -name '*.a')
         [ -z "$found" ]
+    - name: The gem is for this platform and does not need mini_portile2
+      runs: |
+        ruby <<'EOF'
+        spec = Gem::Specification.find_by_name('nokogiri')
+        raise "platform: #{spec.platform}" unless spec.platform.to_s == '${{build.arch}}-linux-gnu'
+        raise 'the gem depends on mini_portile2' if spec.dependencies.any? { |gem| gem.name == 'mini_portile2' }
+        raise 'mini_portile2 is installed' if Gem::Specification.any? { |gem| gem.name == 'mini_portile2' }
+        EOF
+    - name: Bundler takes the gem for a Gemfile.lock with the source gem, the compiled gem or both
+      runs: |
+        cat <<'EOF' > Gemfile
+        source 'https://rubygems.org'
+        gem 'nokogiri'
+        EOF
+        # Prints the Gemfile.lock that rubygems.org leads to when an application is locked for the given platforms.
+        cat <<'EOF' > lock.rb
+        require 'bundler'
+
+        puts 'GEM', '  remote: https://rubygems.org/', '  specs:'
+        if ARGV.include?('ruby')
+          puts '    mini_portile2 (2.8.9)'
+          puts '    nokogiri (${{package.version}})', '      mini_portile2 (~> 2.8.2)', '      racc (~> 1.4)'
+        end
+        if ARGV.include?('${{build.arch}}-linux-gnu')
+          puts '    nokogiri (${{package.version}}-${{build.arch}}-linux-gnu)', '      racc (~> 1.4)'
+        end
+        puts "    racc (#{Gem::Specification.find_by_name('racc').version})", ''
+        # Bundler sorts the platforms, and a frozen lock file in another order is refused.
+        puts 'PLATFORMS', ARGV.sort.map { |platform| "  #{platform}" }, ''
+        puts 'DEPENDENCIES', '  nokogiri', '', 'BUNDLED WITH', "  #{Bundler::VERSION}"
+        EOF
+        for platforms in ruby ${{build.arch}}-linux-gnu "ruby ${{build.arch}}-linux-gnu"; do
+          for frozen in true false; do
+            echo "locked for: $platforms, frozen: $frozen"
+            # Each platform is an argument of its own.
+            ruby lock.rb $platforms > Gemfile.lock
+            BUNDLE_FROZEN=$frozen bundle install --local
+            text=$(BUNDLE_FROZEN=$frozen bundle exec ruby -r nokogiri -e 'puts Nokogiri::HTML5("<p>one").text')
+            [ "$text" = one ]
+          done
+        done
     - name: Read and validate files with the nokogiri command
       runs: |
         echo '<h1>Hello</h1><p>one<p>two' > page.html

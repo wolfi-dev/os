@@ -1,0 +1,163 @@
+# Generated from https://github.com/lostisland/faraday-excon
+package:
+  name: ruby4.1-faraday-excon
+  version: 2.1.0
+  epoch: 0
+  description: Faraday adapter for Excon
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-excon
+      - ruby${{vars.rubyMM}}-faraday
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-excon # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-faraday # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-webmock # upstream-tests: spec/spec_helper.rb requires faraday's faraday_specs_setup, which requires webmock/rspec
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/lostisland/faraday-excon.git
+      tag: v${{package.version}}
+      expected-commit: 30ef3a0f91c69d7bec36c5b6287dfce515c06ee1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+
+vars:
+  gem: faraday-excon
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-net-http
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: A request to a server on 127.0.0.1 through the Excon adapter
+      runs: |
+        ruby <<'EOF'
+        require 'faraday'
+        require 'faraday/excon'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        request = nil
+        thread = Thread.new do
+          client = server.accept
+          request = client.gets.chomp
+          nil until [nil, "\r\n"].include?(client.gets)
+          client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          client.close
+        end
+
+        conn = Faraday.new(url: "http://127.0.0.1:#{server.addr[1]}", request: { timeout: 10 }) { |f| f.adapter :excon }
+        raise "adapter: #{conn.builder.adapter.inspect}" unless conn.builder.adapter.klass == Faraday::Adapter::Excon
+
+        response = conn.get('/greeting', name: 'ruby')
+        raise 'the server is still waiting' unless thread.join(10)
+        raise "request: #{request}" unless request == 'GET /greeting?name=ruby HTTP/1.1'
+        raise "response: #{response.status} #{response.body}" unless response.status == 200 && response.body == 'hello'
+
+        server.close
+        begin
+          conn.get('/greeting')
+        rescue Faraday::ConnectionFailed => e
+          error = e.message
+        end
+        raise "closed port: #{error.inspect}" unless error.to_s.include?('Connection refused')
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'faraday'
+        require 'faraday/excon'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, **ssl|
+          Faraday.new(url: url, ssl: ssl, request: { timeout: 10 }) { |f| f.adapter :excon }.get(path).body
+        end
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            get.call('/untrusted', **ssl)
+          rescue Faraday::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: lostisland/faraday-excon
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

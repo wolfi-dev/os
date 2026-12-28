@@ -1,0 +1,227 @@
+package:
+  name: ruby4.1-kubeclient
+  version: "4.13.0"
+  epoch: 0
+  description: A client for the REST API of Kubernetes
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-faraday
+      - ruby${{vars.rubyMM}}-faraday-follow_redirects
+      - ruby${{vars.rubyMM}}-http
+      - ruby${{vars.rubyMM}}-jsonpath
+      - ruby${{vars.rubyMM}}-recursive-open-struct
+      - ruby${{vars.rubyMM}}-rest-client
+  resources:
+    cpu: "2"
+    memory: 2Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/ManageIQ/kubeclient
+      tag: v${{package.version}}
+      expected-commit: c6e29f9ce9bff133099da01e239dfbdd9710d95a
+
+  - uses: patch
+    with:
+      patches: bump-recursive-open-struct.patch support-http-6.patch
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: kubeclient
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: List, read, create and watch pods on a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'json'
+        require 'kubeclient'
+        require 'socket'
+
+        pod = ->(name) { { kind: 'Pod', apiVersion: 'v1', metadata: { name: name, namespace: 'default', resourceVersion: '7' } } }
+        pods = '/api/v1/namespaces/default/pods'
+        answers = {
+          'GET /api/v1' => [{ kind: 'APIResourceList', resources: [{ name: 'pods', kind: 'Pod', namespaced: true }] }],
+          "GET #{pods}" => [{ kind: 'PodList', metadata: { resourceVersion: '9' }, items: [pod.call('web'), pod.call('db')] }],
+          "GET #{pods}/web" => [pod.call('web')],
+          'GET /api/v1/watch/namespaces/default/pods' =>
+            [{ type: 'ADDED', object: pod.call('web') }, { type: 'DELETED', object: pod.call('db') }],
+        }
+        server = TCPServer.new('127.0.0.1', 0)
+        Thread.new do
+          loop do
+            client = server.accept
+            request = client.gets.split.first(2).join(' ').sub(/\?.*/, '')
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            body = client.read(headers['content-length'].to_i)
+            status, answer =
+              if headers['authorization'] != 'Bearer secret' then ['401 Unauthorized', [{ kind: 'Status', message: 'Unauthorized' }]]
+              elsif request == "POST #{pods}" then ['201 Created', [JSON.parse(body)]]
+              elsif answers.key?(request) then ['200 OK', answers[request]]
+              else ['404 Not Found', [{ kind: 'Status', message: "not found: #{request}" }]]
+              end
+            text = answer.map { |object| "#{JSON.generate(object)}\n" }.join
+            client.write "HTTP/1.1 #{status}\r\nContent-Type: application/json\r\nContent-Length: #{text.bytesize}\r\n" \
+                         "Connection: close\r\n\r\n#{text}"
+            client.close
+          end
+        end
+        connect = lambda do |**auth|
+          Kubeclient::Client.new(
+            "http://127.0.0.1:#{server.addr[1]}/api", 'v1', auth_options: auth, timeouts: { open: 10, read: 10 }
+          )
+        end
+
+        begin
+          connect.call.discover
+        rescue Kubeclient::HttpError => e
+          refused = [e.error_code, e.message]
+        end
+        raise "without a token: #{refused.inspect}" unless refused == [401, 'Unauthorized']
+
+        api = connect.call(bearer_token: 'secret')
+        list = api.get_pods(namespace: 'default')
+        found = [list.resourceVersion, list.map { |item| item.metadata.name }]
+        raise "list: #{found}" unless found == ['9', %w[web db]]
+        found = api.get_pod('web', 'default').metadata.resourceVersion
+        raise "one pod: #{found.inspect}" unless found == '7'
+
+        created = api.create_pod(Kubeclient::Resource.new(metadata: { name: 'new', namespace: 'default' }))
+        found = [created.kind, created.apiVersion, created.metadata.name]
+        raise "created: #{found}" unless found == %w[Pod v1 new]
+
+        notices = []
+        api.watch_pods(namespace: 'default') { |notice| notices << [notice.type, notice.object.metadata.name] }
+        raise "watch: #{notices}" unless notices == [%w[ADDED web], %w[DELETED db]]
+
+        begin
+          api.get_pod('missing', 'default')
+        rescue Kubeclient::ResourceNotFoundError => e
+          missing = e.message
+        end
+        raise "a pod that is not there: #{missing.inspect}" unless missing == "not found: GET #{pods}/missing"
+        EOF
+    - name: Watch stream request is http 6 compatible
+      runs: |
+        cat <<'EOF' > /tmp/watch.rb
+        require 'kubeclient'
+        stream = Kubeclient::Common::WatchStream.new(
+          URI('http://127.0.0.1:1/api/v1/pods?watch=true'), { headers: {} }, formatter: ->(l) { l })
+        begin
+          stream.each { }
+          abort 'expected a connection error'
+        rescue HTTP::ConnectionError
+          puts 'ok'
+        end
+        EOF
+        ruby /tmp/watch.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'kubeclient'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"versions\":[\"v1\"]}\n"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        versions = lambda do |ca_file|
+          ssl = { ca_file: ca_file, verify_ssl: OpenSSL::SSL::VERIFY_PEER }
+          Kubeclient::Client.new("#{url}/trusted", 'v1', ssl_options: ssl, timeouts: { open: 10, read: 10 }).api['versions']
+        end
+        watch = lambda do |ca_file|
+          lines = []
+          Kubeclient::Common::WatchStream.new(
+            URI("#{url}/trusted"), { headers: {}, ssl: { ca_file: ca_file, verify_mode: OpenSSL::SSL::VERIFY_PEER } }, formatter: ->(line) { line }
+          ).each { |line| lines << line }
+          lines
+        end
+        found = versions.call('ca.crt')
+        raise "versions over TLS: #{found.inspect}" unless found == ['v1']
+        found = watch.call('ca.crt')
+        raise "watch over TLS: #{found.inspect}" unless found == ['{"versions":["v1"]}']
+
+        [versions, watch].each do |request|
+          error = nil
+          begin
+            request.call('other.crt')
+          rescue Kubeclient::HttpError, OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise 'an unknown CA was accepted' unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted/api', '/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: ManageIQ/kubeclient
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

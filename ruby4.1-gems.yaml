@@ -1,0 +1,169 @@
+# Generated from https://github.com/rubygems/gems
+package:
+  name: ruby4.1-gems
+  version: "3.0.1"
+  epoch: 0
+  description: Ruby wrapper for the RubyGems.org API
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+  resources:
+    cpu: "1"
+    memory: 2Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-simplecov # upstream-tests: spec/spec_helper.rb requires simplecov (except under mutant or JRuby)
+      - ruby${{vars.rubyMM}}-webmock # upstream-tests: spec/spec_helper.rb requires webmock/rspec
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 44e86b5d43d41d80fd6538f5f9227c78096b862f
+      repository: https://github.com/rubygems/gems
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+
+vars:
+  gem: gems
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Look up, search and list versions on a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'gems'
+        require 'json'
+        require 'socket'
+
+        answers = {
+          '/api/v1/gems/rake.json' => { name: 'rake', version: '13.3.1' },
+          '/api/v1/search.json?query=rake' => [{ name: 'rake' }, { name: 'rake-compiler' }],
+          '/api/v1/versions/rake.json' => [{ number: '13.3.1' }, { number: '13.3.0' }],
+        }
+        server = TCPServer.new('127.0.0.1', 0)
+        Thread.new do
+          loop do
+            client = server.accept
+            answer = answers[client.gets.split[1]]
+            nil until [nil, "\r\n"].include?(client.gets)
+            body = JSON.generate(answer || { error: 'not here' })
+            client.write "HTTP/1.1 #{answer ? '200 OK' : '404 Not Found'}\r\nContent-Type: application/json\r\n" \
+                         "Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}"
+            client.close
+          end
+        end
+        Gems.configure { |config| config.host = "http://127.0.0.1:#{server.addr[1]}" }
+
+        rake = Gems.rubygem('rake')
+        raise "rubygem: #{rake.inspect}" unless rake.name == 'rake' && rake.version == '13.3.1'
+
+        names = Gems.search('rake').map(&:name)
+        raise "search: #{names}" unless names == %w[rake rake-compiler]
+
+        numbers = Gems.versions('rake').map(&:number)
+        raise "versions: #{numbers}" unless numbers == %w[13.3.1 13.3.0]
+
+        begin
+          Gems.rubygem('no-such-gem')
+          raise 'a gem that the server does not know was found'
+        rescue Gems::NotFound
+          puts 'found what is there, and nothing else'
+        end
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'gems'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"name\":\"rake\"}"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        name = lambda do |**ssl|
+          Gems::Client.new(host: url, max_retries: 0, open_timeout: 10, read_timeout: 10, **ssl).rubygem('rake').name
+        end
+        found = name.call(ca_file: 'ca.crt')
+        raise "name over TLS: #{found.inspect}" unless found == 'rake'
+        raise "requests that reached the server: #{paths.inspect}" unless paths.size == 1
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            name.call(**ssl)
+          rescue Gems::NetworkError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths.size == 1
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: rubygems/gems
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

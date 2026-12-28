@@ -1,0 +1,196 @@
+package:
+  name: ruby4.1-llhttp
+  version: "2026.12.05"
+  # NOTE: The versions of the two gems, in vars, may have to be bumped between upgrades.
+  epoch: 0
+  description: Ruby bindings for llhttp.
+  copyright:
+    - license: MPL-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-llhttp-ffi
+      - ruby${{vars.rubyMM}}-llhttp-mri
+  resources:
+    cpu: "2"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - curl # upstream-tests: a spec starts a server and calls it
+      - glibc-${{vars.glibc-version}}-dev
+      - grep
+      - llhttp-dev
+      - openssl-${{vars.openssl-version}}-dev
+      - ruby${{vars.rubyMM}}-async # upstream-tests: runs the server of that spec
+      - ruby${{vars.rubyMM}}-ffi # upstream-tests: llhttp-ffi loads it
+      - ruby${{vars.rubyMM}}-ffi-compiler # builds the extension of llhttp-ffi
+      - ruby${{vars.rubyMM}}-io-endpoint # upstream-tests: opens the socket of that server
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+# The original release tag is in the format: 2023-03-29. We need to convert
+# back into that format before performing a git clone.
+var-transforms:
+  - from: ${{package.version}}
+    match: \.
+    replace: '-'
+    to: mangled-package-version
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+vars:
+  gem-ffi: llhttp-ffi
+  gem-mri: llhttp
+  glibc-version: "2.44"
+  # The build fails when one of these differs from the version in the sources.
+  llhttp-ffi-version: "0.5.2"
+  llhttp-mri-version: "0.6.3"
+  openssl-version: "4.0"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 596501f88df695588df2d764d073340253a6c75f
+      repository: https://github.com/bryanp/llhttp.git
+      tag: ${{vars.mangled-package-version}}
+
+  # Each gem brings a copy of llhttp. Use the packaged library in their place.
+  - runs: |
+      for gem in ffi mri; do
+        rm $gem/ext/llhttp/api.c $gem/ext/llhttp/http.c $gem/ext/llhttp/llhttp.c $gem/ext/llhttp/llhttp.h
+      done
+
+  - uses: patch
+    with:
+      patches: system-llhttp.patch
+
+subpackages:
+  - name: ${{package.name}}-mri
+    description: Ruby bindings for llhttp.
+    pipeline:
+      - working-directory: mri
+        pipeline:
+          - uses: ruby/build
+            with:
+              gem: ${{vars.gem-mri}}
+          - name: Sanity check, compare ACTUAL_LLHTTP_VERSION with LLHTTP_VERSION
+            runs: |
+              export ACTUAL_LLHTTP_VERSION=$(grep -oP 'VERSION = "\K[0-9]+\.[0-9]+\.[0-9]+' lib/llhttp/version.rb)
+              if [ "${ACTUAL_LLHTTP_VERSION}" != "${{vars.llhttp-mri-version}}" ]; then
+                echo "Expected version: ${{vars.llhttp-mri-version}}, but got: ${ACTUAL_LLHTTP_VERSION}. Please update the version in the vars section."
+                exit 1
+              fi
+              mv ${{vars.gem-mri}}-*.gem ${{vars.gem-mri}}.gem
+          - uses: ruby/install
+            with:
+              gem-file: ${{vars.gem-mri}}.gem
+              version: ${{vars.llhttp-mri-version}}
+          - uses: ruby/clean
+      # The specs are in the top folder of the repository; mri/.rspec names it.
+      - uses: upstream-tests/ruby-test
+        with:
+          dir: mri
+          runner: rspec
+    test:
+      pipeline:
+        - uses: test/tw/gem-check
+          with:
+            package: ruby${{vars.rubyMM}}-${{vars.gem-mri}}
+        - uses: test/tw/ldd-check
+
+  - name: ${{package.name}}-ffi
+    description: Ruby FFI bindings for llhttp.
+    dependencies:
+      runtime:
+        - ruby${{vars.rubyMM}}-ffi
+        - ruby${{vars.rubyMM}}-ffi-compiler
+    pipeline:
+      - working-directory: ffi
+        pipeline:
+          - uses: ruby/build
+            with:
+              gem: ${{vars.gem-ffi}}
+          - name: Sanity check, compare ACTUAL_LLHTTP_VERSION with LLHTTP_VERSION
+            runs: |
+              export ACTUAL_LLHTTP_VERSION=$(grep -oP 'VERSION = "\K[0-9]+\.[0-9]+\.[0-9]+' lib/llhttp/version.rb)
+              if [ "${ACTUAL_LLHTTP_VERSION}" != "${{vars.llhttp-ffi-version}}" ]; then
+                echo "Expected version: ${{vars.llhttp-ffi-version}}, but got: ${ACTUAL_LLHTTP_VERSION}. Please update the version in the vars section."
+                exit 1
+              fi
+              mv ${{vars.gem-ffi}}-*.gem ${{vars.gem-ffi}}.gem
+          - uses: ruby/install
+            with:
+              gem-file: ${{vars.gem-ffi}}.gem
+              version: ${{vars.llhttp-ffi-version}}
+          - uses: ruby/clean
+      # The specs are in the top folder of the repository; ffi/.rspec names it.
+      - uses: upstream-tests/ruby-test
+        with:
+          dir: ffi
+          runner: rspec
+    test:
+      pipeline:
+        - uses: test/tw/gem-check
+          with:
+            require: llhttp
+        - uses: test/tw/ldd-check
+
+update:
+  enabled: true
+  # The original release tag is in the format: 2023-03-29, but that is not a
+  # valid apk package version, so we need to convert it to 2023.03.29.
+  version-transform:
+    - match: \-
+      replace: .
+  github:
+    identifier: bryanp/llhttp
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - name: Both gems parse a request
+      runs: |
+        cat > /tmp/test.rb <<'EOF'
+        name = ARGV.fetch(0)
+        gem name
+        require 'llhttp'
+        unless $LOADED_FEATURES.any? { |file| file.match?(%r{/#{name}-\d[^/]*/lib/llhttp\.rb\z}) }
+          raise "llhttp was not loaded from the gem #{name}"
+        end
+
+        class Delegate < LLHttp::Delegate
+          attr_reader :events
+
+          def initialize = @events = []
+          def on_message_begin = @events << :begin
+          def on_url(url) = @events << url
+          def on_message_complete = @events << :complete
+        end
+
+        delegate = Delegate.new
+        parser = LLHttp::Parser.new(delegate, type: :request)
+        parser << "GET /hello HTTP/1.1\r\n\r\n"
+        parser.finish
+        raise "events: #{delegate.events}" unless delegate.events == [:begin, '/hello', :complete]
+        raise "method: #{parser.method_name}" unless parser.method_name == 'GET'
+
+        begin
+          LLHttp::Parser.new(Delegate.new, type: :request) << "no request at all\r\n\r\n"
+          raise 'broken input was accepted'
+        rescue LLHttp::Error => e
+          puts "#{name}: #{e.message}"
+        end
+
+        raise 'the packaged llhttp is not in use' unless File.read('/proc/self/maps').include?('/libllhttp.so.')
+        EOF
+        ruby /tmp/test.rb llhttp
+        ruby /tmp/test.rb llhttp-ffi

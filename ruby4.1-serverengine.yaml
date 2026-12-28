@@ -1,0 +1,172 @@
+package:
+  name: ruby4.1-serverengine
+  version: 2.4.0
+  epoch: 0
+  description: A framework to implement robust multiprocess servers like Unicorn
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-sigdump
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 2Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: serverengine
+  glibc-version: "2.44"
+
+pipeline:
+  # This package makes use of `git ls-files` in it's gemspec so the git repo
+  # must be checked out in order for the gem to build with all files.
+  - uses: git-checkout
+    with:
+      destination: ${{vars.gem}}
+      expected-commit: c93a592bb9642cdb8880fe9366bbee37e5b764cd
+      repository: https://github.com/fluent/serverengine.git
+      tag: v${{package.version}}
+
+  - working-directory: ${{vars.gem}}
+    pipeline:
+      - uses: ruby/build
+        with:
+          gem: ${{vars.gem}}
+      - uses: ruby/install
+        with:
+          gem: ${{vars.gem}}
+          version: ${{package.version}}
+      - uses: ruby/clean
+
+update:
+  enabled: true
+  github:
+    identifier: fluent/serverengine
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - curl
+        - wait-for-it
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          serverengine
+          serverengine/blocking_flag
+          serverengine/command_sender
+          serverengine/config_loader
+          serverengine/daemon
+          serverengine/daemon_logger
+          serverengine/privilege
+          serverengine/process_manager
+          serverengine/signal_thread
+          serverengine/signals
+          serverengine/socket_manager
+          serverengine/socket_manager_unix
+          serverengine/supervisor
+          serverengine/utils
+          serverengine/version
+          serverengine/worker
+    - name: Serve requests, and replace a worker that was killed
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          cat <<'EOF' > /tmp/server.rb
+          require 'serverengine'
+          require 'socket'
+
+          File.write('/tmp/server.pid', Process.pid)
+
+          module Server
+            attr_reader :socket
+
+            def before_run
+              @socket = TCPServer.new(config[:bind], config[:port])
+            end
+          end
+
+          module Worker
+            def initialize
+              @stop = ServerEngine::BlockingFlag.new
+            end
+
+            def run
+              logger.info "Worker #{worker_id} is ready"
+              until @stop.set?
+                next unless server.socket.wait_readable(0.1)
+                client = server.socket.accept_nonblock(exception: false)
+                next if client == :wait_readable
+                nil until [nil, "\r\n"].include?(client.gets)
+                client.write "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n#{worker_id}:#{Process.pid}"
+                client.close
+              end
+            end
+
+            def stop
+              @stop.set!
+            end
+          end
+
+          ServerEngine.create(Server, Worker, worker_type: 'process', workers: 2, bind: '127.0.0.1', port: 9292,
+                              restart_worker_interval: 0, log: '-').run
+          EOF
+        start: /usr/bin/ruby /tmp/server.rb
+        timeout: 30
+        expected_output: |
+          Worker 0 is ready
+        # The defaults that a Ruby program can print, and how Ruby reports an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Address already in use
+          Error:
+          Error)
+        post: |
+          wait-for-it 127.0.0.1:9292 -t 10
+          ask() { curl --fail --silent --show-error --max-time 10 http://127.0.0.1:9292/; }
+
+          answer=$(ask)
+          worker=${answer%:*}
+          pid=${answer#*:}
+          kill -KILL "$pid"
+
+          tries=0
+          until answer=$(ask) && [ "${answer%:*}" = "$worker" ] && [ "${answer#*:}" != "$pid" ]; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 100 ]; then
+              echo "worker $worker was not replaced"
+              exit 1
+            fi
+            sleep 0.2
+          done
+
+          # error_strings are looked for before post runs, so read the log again.
+          log=$(readlink "/proc/$(cat /tmp/server.pid)/fd/1")
+          grep -F "Worker $worker exited unexpectedly" "$log"
+          if grep -E "ERROR|FAIL|FATAL|Error[:)]" "$log" | grep -vF "Worker $worker exited unexpectedly"; then
+            echo "the server logged another error"
+            exit 1
+          fi

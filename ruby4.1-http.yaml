@@ -1,0 +1,183 @@
+package:
+  name: ruby4.1-http
+  version: "6.0.7"
+  epoch: 0
+  description: An easy-to-use client library for making requests from Ruby. It uses a simple method chaining system for building requests, similar to Python's Requests.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-addressable
+      - ruby${{vars.rubyMM}}-base64
+      - ruby${{vars.rubyMM}}-http-cookie
+      - ruby${{vars.rubyMM}}-http-form_data
+      - ruby${{vars.rubyMM}}-llhttp
+  resources:
+    cpu: "2"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/httprb/http
+      tag: v${{package.version}}
+      expected-commit: e1b19098f265c0bde4514f34d3b207e887d2fd1e
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: http
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Send requests to a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'http'
+        require 'json'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        url = "http://127.0.0.1:#{server.addr[1]}"
+        requests = []
+        Thread.new do
+          loop do
+            client = server.accept
+            request = { 'line' => client.gets.chomp }
+            while (header = client.gets.to_s.chomp) != ''
+              name, value = header.split(': ', 2)
+              request[name.downcase] = value
+            end
+            request['body'] = client.read(request['content-length'].to_i)
+            requests << request
+            status, extra, body =
+              case request['line']
+              when 'GET /start HTTP/1.1' then ['302 Found', "Location: /target\r\n", '']
+              when 'GET /missing HTTP/1.1' then ['404 Not Found', '', 'no such page']
+              else ['200 OK', "Content-Type: application/json\r\n", JSON.generate(line: request['line'])]
+              end
+            client.write "HTTP/1.1 #{status}\r\n#{extra}Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}"
+            client.close
+          end
+        end
+        check = ->(what, found, expected) { raise "#{what}: #{found.inspect}" unless found == expected }
+        http = HTTP.timeout(10)
+
+        response = http.headers('X-Color' => 'blue').get("#{url}/greeting", params: { name: 'ruby' })
+        check.call('GET status', response.status.success?, true)
+        check.call('GET body', response.parse, { 'line' => 'GET /greeting?name=ruby HTTP/1.1' })
+        check.call('GET header', requests.last['x-color'], 'blue')
+
+        http.post("#{url}/json", json: { n: 1 })
+        check.call('JSON', requests.last.values_at('line', 'body'), ['POST /json HTTP/1.1', '{"n":1}'])
+        http.post("#{url}/form", form: { a: 'b c' })
+        check.call('form', requests.last['body'], 'a=b+c')
+        http.cookies(flavor: 'oat').get(url)
+        check.call('cookie', requests.last['cookie'], 'flavor=oat')
+        http.basic_auth(user: 'ruby', pass: 'secret').get(url)
+        check.call('password', requests.last['authorization'], 'Basic cnVieTpzZWNyZXQ=')
+
+        check.call('redirect', http.get("#{url}/start").code, 302)
+        check.call('followed', http.follow(max_hops: 2).get("#{url}/start").parse, { 'line' => 'GET /target HTTP/1.1' })
+        missing = http.get("#{url}/missing")
+        check.call('missing page', [missing.code, missing.to_s], [404, 'no such page'])
+
+        server.close
+        begin
+          http.get(url)
+        rescue HTTP::ConnectionError => e
+          error = e.message
+        end
+        raise "closed port: #{error.inspect}" unless error.to_s.include?('failed to connect')
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'http'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = ->(path, **ssl) { HTTP.timeout(10).get(url + path, ssl: ssl).to_s }
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            get.call('/untrusted', **ssl)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: httprb/http
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

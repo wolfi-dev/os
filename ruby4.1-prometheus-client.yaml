@@ -1,0 +1,241 @@
+package:
+  name: ruby4.1-prometheus-client
+  version: "5.0.0"
+  epoch: 0
+  description: A suite of instrumentation metric primitives that can be exposed through a web services interface.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+  resources:
+    cpu: "1"
+    memory: 5Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: fb699ea89743d973a3d6369286f74a40c5c9e076
+      repository: https://github.com/prometheus/client_ruby
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: prometheus-client
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: prometheus/client_ruby
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-rack
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          prometheus/client
+          prometheus/client/push
+          prometheus/middleware/collector
+          prometheus/middleware/exporter
+    - name: Count requests and exceptions with the Rack middlewares
+      runs: |
+        ruby <<'EOF'
+        require 'prometheus/middleware/collector'
+        require 'prometheus/middleware/exporter'
+        require 'rack'
+
+        app = Rack::Builder.new do
+          use Prometheus::Middleware::Collector
+          use Prometheus::Middleware::Exporter
+          run lambda { |env|
+            raise 'broken on purpose' if env['PATH_INFO'] == '/broken'
+
+            [200, { 'content-type' => 'text/plain' }, ['hello']]
+          }
+        end.to_app
+        requests = Rack::MockRequest.new(app)
+
+        3.times { requests.get('/hello') }
+        begin
+          requests.get('/broken')
+        rescue RuntimeError => e
+          error = e.message
+        end
+        raise "the exception of the application: #{error.inspect}" unless error == 'broken on purpose'
+
+        metrics = requests.get('/metrics').body.lines(chomp: true)
+        [
+          '# TYPE http_server_requests_total counter',
+          'http_server_requests_total{code="200",method="get",path="/hello"} 3.0',
+          'http_server_exceptions_total{exception="RuntimeError"} 1.0',
+        ].each { |line| raise "not in the metrics: #{line}\n#{metrics.join("\n")}" unless metrics.include?(line) }
+        EOF
+    - name: Every kind of metric, and files that processes share
+      runs: |
+        timeout 60 ruby <<'EOF'
+        require 'prometheus/client'
+        require 'prometheus/client/data_stores/direct_file_store'
+        require 'prometheus/client/formats/text'
+        require 'tmpdir'
+
+        Prometheus::Client.config.data_store = Prometheus::Client::DataStores::DirectFileStore.new(dir: Dir.mktmpdir)
+        registry = Prometheus::Client.registry
+        jobs = registry.counter(:jobs_total, docstring: 'Jobs', labels: [:queue])
+        depth = registry.gauge(:depth, docstring: 'Depth', store_settings: { aggregation: :sum })
+        seconds = registry.histogram(:seconds, docstring: 'Seconds', buckets: [1, 5])
+
+        # The child counts in files of its own, and the parent adds up both.
+        pid = fork { jobs.increment(labels: { queue: 'mail' }, by: 2) }
+        Process.wait(pid)
+        raise "the child failed: #{$?}" unless $?.success?
+        jobs.increment(labels: { queue: 'mail' })
+        depth.set(7)
+        [0.5, 3, 30].each { |value| seconds.observe(value) }
+
+        text = Prometheus::Client::Formats::Text.marshal(registry).lines(chomp: true)
+        [
+          'jobs_total{queue="mail"} 3.0', 'depth 7.0', 'seconds_bucket{le="1"} 1.0', 'seconds_bucket{le="5"} 2.0',
+          'seconds_bucket{le="+Inf"} 3.0', 'seconds_sum 33.5', 'seconds_count 3.0',
+        ].each { |line| raise "not in the metrics: #{line}\n#{text.join("\n")}" unless text.include?(line) }
+
+        begin
+          jobs.increment(labels: { color: 'blue' })
+        rescue Prometheus::Client::LabelSetValidator::InvalidLabelSetError => e
+          error = e
+        end
+        raise 'a label that the metric does not have was accepted' unless error
+        EOF
+    - name: Push metrics to a gateway on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'prometheus/client'
+        require 'prometheus/client/push'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        requests = []
+        Thread.new do
+          loop do
+            client = server.accept
+            line = client.gets.chomp
+            length = 0
+            password = nil
+            until [nil, "\r\n"].include?(header = client.gets)
+              name, value = header.chomp.split(': ', 2)
+              length = value.to_i if name.casecmp?('content-length')
+              password = value if name.casecmp?('authorization')
+            end
+            requests << [line, password, client.read(length)]
+            status = line.include?('/job/unknown') ? '404 Not Found' : '202 Accepted'
+            client.write "HTTP/1.1 #{status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            client.close
+          end
+        end
+        push = lambda do |job|
+          Prometheus::Client::Push.new(
+            job: job, gateway: "http://127.0.0.1:#{server.addr[1]}", grouping_key: { instance: 'one' }, open_timeout: 10, read_timeout: 10
+          )
+        end
+        registry = Prometheus::Client::Registry.new
+        registry.counter(:jobs_total, docstring: 'Jobs').increment
+
+        gateway = push.call('nightly')
+        gateway.basic_auth('ruby', 'secret')
+        gateway.add(registry)
+        gateway.replace(registry)
+        gateway.delete
+        lines = requests.map(&:first)
+        path = '/metrics/job/nightly/instance/one'
+        raise "requests: #{lines}" unless lines == ["POST #{path} HTTP/1.1", "PUT #{path} HTTP/1.1", "DELETE #{path} HTTP/1.1"]
+        raise "passwords: #{requests}" unless requests.all? { |request| request[1] == 'Basic cnVieTpzZWNyZXQ=' }
+        raise "metrics: #{requests[0]}" unless requests[0][2].lines(chomp: true).include?('jobs_total 1.0')
+
+        begin
+          push.call('unknown').add(registry)
+        rescue Prometheus::Client::Push::HttpClientError => e
+          error = e.message
+        end
+        raise "a push that the gateway refused: #{error.inspect}" unless error.to_s.include?('404')
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'prometheus/client/push'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        begin
+          Prometheus::Client::Push.new(job: 'nightly', gateway: url, open_timeout: 10, read_timeout: 10).delete
+        ensure
+          puts "requests that reached the server: #{paths}"
+        end
+        EOF
+        SSL_CERT_FILE=ca.crt ruby tls.rb > output.txt
+        grep -Fx 'requests that reached the server: ["/metrics/job/nightly"]' output.txt
+        rc=0
+        SSL_CERT_FILE=other.crt ruby tls.rb > output.txt 2> error.txt || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'certificate verify failed' error.txt
+        grep -Fx 'requests that reached the server: []' output.txt

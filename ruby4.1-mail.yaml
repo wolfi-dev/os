@@ -1,0 +1,224 @@
+package:
+  name: ruby4.1-mail
+  version: "2.9.1"
+  epoch: 0
+  description: A really Ruby Mail handler.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-mini_mime
+      - ruby${{vars.rubyMM}}-net-imap
+      - ruby${{vars.rubyMM}}-net-pop
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/mikel/mail
+      tag: ${{package.version}}
+      expected-commit: d645d7b5b7d03218b0bc8971ef041c991a63f5f7
+
+  # The 2.9.1 tag has BUILD = 'edge' in version.rb, making the gem
+  # version 2.9.1.edge instead of 2.9.1. Patch it to match the tag.
+  - uses: sed
+    with:
+      path: lib/mail/version.rb
+      pattern: BUILD = 'edge'
+      replacement: BUILD = nil
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: mail
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: mikel/mail
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Send a message with an attachment over SMTP and fetch it over POP3
+      runs: |
+        cat <<'EOF' > mail.rb
+        gem "${{vars.gem}}", "= ${{package.version}}"
+        require "mail"
+        require "socket"
+
+        # The SMTP server refuses the recipient nobody@example.com and keeps what it accepts.
+        smtp = TCPServer.new("127.0.0.1", 0)
+        accepted = []
+        smtp_thread = Thread.new do
+          2.times do
+            client = smtp.accept
+            client.write "220 ready\r\n"
+            while (command = client.gets&.chomp)
+              case command
+              when "RCPT TO:<nobody@example.com>" then client.write "550 no such user\r\n"
+              when "DATA"
+                client.write "354 go on\r\n"
+                message = +""
+                until (line = client.gets) == ".\r\n"
+                  message << line.delete_prefix(".")
+                end
+                accepted << message
+                client.write "250 accepted\r\n"
+              when "QUIT" then client.write "221 bye\r\n"
+              else client.write "250 ok\r\n"
+              end
+            end
+            client.close
+          end
+        end
+
+        send_to = lambda do |recipient|
+          mail = Mail.new do
+            from "alice@example.com"
+            to recipient
+            subject "Grüße"
+            body "message body"
+            add_file filename: "data.bin", content: "\x00\xFF\r\n.\r\n".b
+          end
+          mail.delivery_method :smtp, address: "127.0.0.1", port: smtp.addr[1]
+          mail.deliver!
+        end
+        send_to.call("bob@example.com")
+        refused = nil
+        begin
+          send_to.call("nobody@example.com")
+        rescue Net::SMTPFatalError => e
+          refused = e
+        end
+        raise "the refused recipient raised #{refused.inspect}" unless refused&.message.to_s.include?("no such user")
+        raise "the SMTP server did not finish within 10 seconds" unless smtp_thread.join(10)
+        raise "the SMTP server accepted #{accepted.size} messages" unless accepted.size == 1
+
+        # The POP3 server hands out the message that the SMTP server accepted.
+        stored = accepted.first
+        replies = {
+          "USER bob" => "+OK\r\n",
+          "PASS secret" => "+OK\r\n",
+          "STAT" => "+OK 1 #{stored.bytesize}\r\n",
+          "LIST" => "+OK\r\n1 #{stored.bytesize}\r\n.\r\n",
+          "RSET" => "+OK\r\n",
+          "RETR 1" => "+OK\r\n#{stored.gsub(/^\./, "..")}.\r\n",
+          "QUIT" => "+OK bye\r\n"
+        }
+        pop3 = TCPServer.new("127.0.0.1", 0)
+        pop3_thread = Thread.new do
+          client = pop3.accept
+          client.write "+OK ready\r\n"
+          while (command = client.gets&.chomp)
+            client.write replies.fetch(command, "-ERR refused\r\n")
+          end
+          client.close
+        end
+        mailbox = Mail::POP3.new(address: "127.0.0.1", port: pop3.addr[1], user_name: "bob", password: "secret", read_timeout: 10)
+        mails = mailbox.all
+        raise "the POP3 server did not finish within 10 seconds" unless pop3_thread.join(10)
+        raise "fetched #{mails.size} messages" unless mails.size == 1
+
+        mail = mails.first
+        fields = [mail.from, mail.to, mail.subject, mail.text_part.decoded]
+        raise "fields: #{fields.inspect}" unless fields == [["alice@example.com"], ["bob@example.com"], "Grüße", "message body"]
+        files = mail.attachments.map { |file| [file.filename, file.decoded.b] }
+        raise "attachments: #{files.inspect}" unless files == [["data.bin", "\x00\xFF\r\n.\r\n".b]]
+        EOF
+        timeout 60 ruby mail.rb
+    - name: Send only to a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        gem "${{vars.gem}}", "= ${{package.version}}"
+        require "mail"
+        require "openssl"
+        require "socket"
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read("server.crt"))
+        context.key = OpenSSL::PKey.read(File.read("server.key"))
+        server = TCPServer.new("127.0.0.1", 0)
+        senders = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            client.write "220 ready\r\n"
+            while (command = client.gets&.chomp)
+              senders << command if command.start_with?("MAIL FROM:")
+              if command == "DATA"
+                client.write "354 go on\r\n"
+                nil until client.gets == ".\r\n"
+              end
+              client.write "250 ok\r\n"
+            end
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+
+        deliver = lambda do |sender, options|
+          mail = Mail.new(from: sender, to: "bob@example.com", subject: "hello", body: "message body")
+          mail.delivery_method :smtp, address: "127.0.0.1", port: server.addr[1], tls: true, **options
+          mail.deliver!
+        end
+        # {} means the system's CA certificates, which the package brings as a dependency.
+        system_cas = OpenSSL::X509::DEFAULT_CERT_FILE
+        raise "no CA certificates in #{system_cas}" unless File.size?(system_cas)
+        [{ ca_file: "other.crt" }, {}].each do |options|
+          error = nil
+          begin
+            deliver.call("mallory@example.com", options)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{options}" unless error&.message.to_s.include?("certificate verify failed")
+        end
+        # Last, because ca_file adds the CA to the certificates that the whole process trusts.
+        deliver.call("alice@example.com", { ca_file: "ca.crt" })
+        raise "senders that reached the server: #{senders.inspect}" unless senders == ["MAIL FROM:<alice@example.com>"]
+        EOF
+        timeout 60 ruby tls.rb

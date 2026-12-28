@@ -1,0 +1,234 @@
+# Generated from https://github.com/mongodb/mongo-ruby-driver
+package:
+  name: ruby4.1-mongo
+  version: "2.26.2"
+  epoch: 0
+  description: A pure-Ruby driver for connecting to, querying, and manipulating MongoDB databases
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-bson
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: e94ed6747b7d3c94092f0a6c0c5ddd2d79f4619a
+      repository: https://github.com/mongodb/mongo-ruby-driver
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: mongo
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: mongodb/mongo-ruby-driver
+    strip-prefix: v
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Parse a connection string and fail to reach a closed port
+      runs: |
+        ruby <<'EOF'
+        require "mongo"
+
+        Mongo::Logger.logger.level = Logger::FATAL
+
+        uri = Mongo::URI.new(
+          "mongodb://greeter:secret@127.0.0.1:27017/hello_world?tls=true&authMechanism=SCRAM-SHA-256"
+        )
+        raise "unexpected servers: #{uri.servers}" unless uri.servers == ["127.0.0.1:27017"]
+        raise "unexpected database: #{uri.database}" unless uri.database == "hello_world"
+        raise "unexpected user: #{uri.credentials}" unless uri.credentials[:user] == "greeter"
+        raise "TLS not requested: #{uri.uri_options}" unless uri.uri_options[:ssl] == true
+        raise "unexpected mechanism: #{uri.uri_options}" unless uri.uri_options[:auth_mech] == :scram256
+        puts "parsed: #{uri.servers.first}/#{uri.database}"
+
+        # Nothing listens on port 1, so the driver has to give up, and say why.
+        client = Mongo::Client.new(["127.0.0.1:1"], connect: :direct, server_selection_timeout: 1)
+        begin
+          client.database.command(ping: 1)
+          raise "a command succeeded against a closed port"
+        rescue Mongo::Error::NoServerAvailable => e
+          puts "refused: #{e.class}"
+        ensure
+          client.close
+        end
+        EOF
+    - name: Store, find and refuse documents on a server on 127.0.0.1, in the clear and over TLS
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        # A server that keeps documents in memory and speaks as much of the MongoDB protocol as the test needs.
+        cat <<'EOF' > server.rb
+        require 'bson'
+        require 'openssl'
+        require 'socket'
+
+        class Server
+          HELLO = { ok: 1, isWritablePrimary: true, ismaster: true, helloOk: true, minWireVersion: 0, maxWireVersion: 21,
+                    maxBsonObjectSize: 16_777_216, maxMessageSizeBytes: 48_000_000, maxWriteBatchSize: 100_000 }.freeze
+
+          attr_reader :address
+
+          def initialize(tls: nil)
+            @documents = []
+            server = TCPServer.new('127.0.0.1', 0)
+            @address = "127.0.0.1:#{server.addr[1]}"
+            Thread.new { loop { Thread.new(server.accept) { |socket| serve(socket, tls) } } }
+          end
+
+          private
+
+          def serve(socket, tls)
+            socket = OpenSSL::SSL::SSLSocket.new(socket, tls).accept if tls
+            while (header = socket.read(16))
+              length, id, _, opcode = header.unpack('l<4')
+              buffer = BSON::ByteBuffer.new(socket.read(length - 16))
+              buffer.get_int32
+              socket.write(opcode == 2004 ? old_reply(id, buffer) : reply(id, buffer))
+            end
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          end
+
+          # The first message of a connection may have the old format.
+          def old_reply(id, buffer)
+            buffer.get_cstring
+            2.times { buffer.get_int32 }
+            body = answer(BSON::Document.from_bson(buffer))
+            [36 + body.bytesize, 0, id, 1, 8, 0, 0, 1].pack('l<5q<l<2') + body
+          end
+
+          def reply(id, buffer)
+            command = {}
+            until buffer.length.zero?
+              if buffer.get_byte.ord.zero?
+                command.update(BSON::Document.from_bson(buffer))
+              else
+                rest = buffer.length - buffer.get_int32
+                name = buffer.get_cstring
+                command[name] = []
+                command[name] << BSON::Document.from_bson(buffer) while buffer.length > rest
+              end
+            end
+            body = answer(command)
+            [21 + body.bytesize, 0, id, 2013, 0, 0].pack('l<5C') + body
+          end
+
+          def answer(command)
+            name, collection = command.first
+            result =
+              case name
+              when 'hello', 'ismaster', 'isMaster' then HELLO
+              when 'insert' then { ok: 1, n: @documents.concat(command['documents']).size }
+              when 'find'
+                found = @documents.select { |document| command['filter'].all? { |key, value| document[key] == value } }
+                { ok: 1, cursor: { id: 0, ns: "library.#{collection}", firstBatch: found } }
+              else { ok: 0, errmsg: "no such command: '#{name}'", code: 59 }
+              end
+            result.to_bson.to_s
+          end
+        end
+        EOF
+        cat <<'EOF' > client.rb
+        require 'mongo'
+        require 'stringio'
+        require './server'
+
+        log = StringIO.new
+        Mongo::Logger.logger = Logger.new(log)
+        connect = lambda do |server, **options, &block|
+          defaults = { connect: :direct, connect_timeout: 5, database: 'library', server_selection_timeout: 5, socket_timeout: 10 }
+          client = Mongo::Client.new([server.address], defaults.merge(options))
+          block.call(client)
+        ensure
+          client&.close
+        end
+        store = lambda do |client|
+          books = [{ title: 'Dracula', year: 1897 }, { title: 'Emma', year: 1815 }]
+          count = client[:books].insert_many(books).inserted_count
+          raise "stored: #{count}" unless count == 2
+          found = client[:books].find(year: 1897).map { |book| book['title'] }
+          raise "found: #{found}" unless found == ['Dracula']
+          begin
+            client.database.command(dance: 1)
+          rescue Mongo::Error::OperationFailure => e
+            error = e
+          end
+          raise "an unknown command: #{error.inspect}" unless error&.code == 59
+        end
+
+        connect.call(Server.new, &store)
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = Server.new(tls: context)
+        connect.call(server, ssl: true, ssl_ca_cert: 'ca.crt', &store)
+        raise 'a trusted server was refused' if log.string.include?('certificate verify failed')
+
+        [{ ssl_ca_cert: 'other.crt' }, {}].each do |ca|
+          log.truncate(0)
+          log.rewind
+          error = nil
+          begin
+            connect.call(server, ssl: true, server_selection_timeout: 1, **ca) { |client| client.database.command(ping: 1) }
+          rescue Mongo::Error::NoServerAvailable => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ca}" unless error && log.string.include?('certificate verify failed')
+        end
+        EOF
+        ruby client.rb
+    - name: Use the driver in the console
+      runs: |
+        printf 'puts "driver #{Mongo::VERSION}"\nNoSuchThing\n' | mongo_console > console.txt 2>&1
+        grep -F 'driver ${{package.version}}' console.txt
+        grep -F 'uninitialized constant NoSuchThing' console.txt
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

@@ -1,0 +1,98 @@
+package:
+  name: ruby4.1-sigdump
+  version: 0.2.5
+  epoch: 0
+  description: Setup signal handler which dumps backtrace of running threads and number of allocated objects per class. Require 'sigdump/setup', send SIGCONT, and see /tmp/sigdump-<pid>.log.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: sigdump
+  glibc-version: "2.44"
+
+pipeline:
+  # This package makes use of `git ls-files` in it's gemspec so the git repo
+  # must be checked out in order for the gem to build with all files.
+  - uses: git-checkout
+    with:
+      destination: ${{vars.gem}}
+      expected-commit: 5be55405d18b43e70f30fb397376014a88d4b8fd
+      repository: https://github.com/frsyuki/sigdump.git
+      tag: v${{package.version}}
+
+  - working-directory: ${{vars.gem}}
+    pipeline:
+      - uses: patch
+        with:
+          patches: |
+            ../remove-has_rdoc-ruby4.1.patch
+      - uses: ruby/build
+        with:
+          gem: ${{vars.gem}}
+      - uses: ruby/install
+        with:
+          gem: ${{vars.gem}}
+          version: ${{package.version}}
+      - uses: ruby/clean
+
+update:
+  enabled: true
+  github:
+    identifier: frsyuki/sigdump
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          sigdump
+          sigdump/setup
+    - name: Write a dump when the signal arrives
+      runs: |
+        cat <<'EOF' > dump.rb
+        require 'timeout'
+
+        def wait_for_work(queue) = queue.pop
+
+        queue = Queue.new
+        thread = Thread.new { wait_for_work(queue) }
+        Timeout.timeout(10) do
+          sleep 0.05 until thread.stop?
+          Process.kill(ARGV.fetch(0), Process.pid)
+          sleep 0.05 until File.size?(ENV.fetch('SIGDUMP_PATH'))
+        end
+        queue << :done
+        raise 'the thread did not finish' unless thread.join(10)
+
+        dump = File.read(ENV.fetch('SIGDUMP_PATH'))
+        [/\ASigdump at .* process #{Process.pid} \(dump\.rb\)$/, /^  Thread .* status=run /, /^  Thread .* status=sleep /,
+         /wait_for_work/, /^  Built-in objects:$/].each do |line|
+          raise "#{line.inspect} is not in the dump:\n#{dump}" unless dump.match?(line)
+        end
+        EOF
+        SIGDUMP_PATH=first.log ruby -r sigdump/setup dump.rb CONT
+        SIGDUMP_PATH=second.log SIGDUMP_SIGNAL=USR1 ruby -r sigdump/setup dump.rb USR1

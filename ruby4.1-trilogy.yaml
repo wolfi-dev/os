@@ -1,0 +1,174 @@
+# Generated from https://github.com/trilogy-libraries/trilogy
+package:
+  name: ruby4.1-trilogy
+  version: "2.13.3"
+  epoch: 0
+  description: A friendly MySQL-compatible library for Ruby, binding to libtrilogy
+  copyright:
+    - license: MIT
+    - license: curl
+      paths:
+        - "*/vendor/curl_hostcheck.*"
+        - "*/trilogy/cext.so" # curl_hostcheck.c is compiled in
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - openssl-${{vars.openssl-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 518b2d51d5b4dd7571e3bd95fb7322fb7653f283
+      repository: https://github.com/trilogy-libraries/trilogy
+      tag: v${{package.version}}
+
+  # The gem lives in contrib/ruby; its extension builds the C library that
+  # the rest of the repository holds.
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: contrib/ruby
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: contrib/ruby
+
+  - uses: ruby/clean
+
+vars:
+  gem: trilogy
+  glibc-version: "2.44"
+  mariadb-version: "13.1"
+  openssl-version: "4.0"
+
+update:
+  enabled: true
+  github:
+    identifier: trilogy-libraries/trilogy
+    strip-prefix: v
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - mariadb-${{vars.mariadb-version}}
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+    - uses: test/tw/ldd-check
+    - name: Query a MariaDB server
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          set -euo pipefail
+          mkdir -p /tmp/trilogy-test/data /tmp/trilogy-test/run
+          mariadb-install-db --user=root --datadir=/tmp/trilogy-test/data \
+            --auth-root-authentication-method=normal --skip-test-db
+        start: /usr/bin/mariadbd --user=root --datadir=/tmp/trilogy-test/data --socket=/tmp/trilogy-test/run/mariadbd.sock --pid-file=/tmp/trilogy-test/run/mariadbd.pid --skip-networking
+        expected_output: |
+          Starting MariaDB
+          InnoDB: Completed initialization of buffer pool
+          ready for connections
+        # The server marks its errors with this. Its log also has names such as strict_trans_tables_on_error.
+        error_strings: |
+          [[]ERROR[]]
+          command not found
+        post: |
+          set -euo pipefail
+          ruby <<'EOF' | tee /tmp/trilogy-test/client.log
+          require "trilogy"
+
+          client = Trilogy.new(socket: "/tmp/trilogy-test/run/mariadbd.sock", username: "root")
+          begin
+            client.query("CREATE DATABASE hello_world")
+            client.change_db("hello_world")
+            client.query("CREATE TABLE greetings (id integer PRIMARY KEY, message text NOT NULL)")
+            client.query("INSERT INTO greetings VALUES (1, 'Hello, world!')")
+            raise "the insert affected #{client.affected_rows} rows" unless client.affected_rows == 1
+
+            result = client.query("SELECT id, message FROM greetings")
+            raise "unexpected fields: #{result.fields}" unless result.fields == %w[id message]
+            raise "unexpected rows: #{result.rows}" unless result.rows == [[1, "Hello, world!"]]
+            puts "greeting: #{result.rows.first.last}"
+          ensure
+            client.close
+          end
+          EOF
+          grep -Fx 'greeting: Hello, world!' /tmp/trilogy-test/client.log
+    - name: Trust only a MariaDB server whose certificate the CA signed for its name
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          set -euo pipefail
+          mkdir -p /tmp/trilogy-tls/data
+          cd /tmp/trilogy-tls
+          # ca signs the certificate of the server, other signs nothing. The certificate names localhost, not 127.0.0.1.
+          for ca in ca other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+          done
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          echo "subjectAltName=DNS:localhost" > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+          mariadb-install-db --user=root --datadir=/tmp/trilogy-tls/data \
+            --auth-root-authentication-method=normal --skip-test-db
+        start: /usr/bin/mariadbd --user=root --datadir=/tmp/trilogy-tls/data --socket=/tmp/trilogy-tls/mariadbd.sock --pid-file=/tmp/trilogy-tls/mariadbd.pid --bind-address=127.0.0.1 --port=33061 --ssl-cert=/tmp/trilogy-tls/server.crt --ssl-key=/tmp/trilogy-tls/server.key
+        expected_output: |
+          ready for connections
+        error_strings: |
+          [[]ERROR[]]
+          command not found
+        post: |
+          cd /tmp/trilogy-tls
+          ruby <<'EOF'
+          require 'trilogy'
+
+          check_tls = lambda do |host, **options|
+            client = Trilogy.new(host: host, port: 33061, username: 'root', ssl: true, connect_timeout: 10, read_timeout: 10, **options)
+            found = client.query("SHOW SESSION STATUS LIKE 'Ssl_version'").rows.first.last
+            raise "TLS version: #{found.inspect}" unless found.start_with?('TLSv1.')
+          ensure
+            client&.close
+          end
+          check_refused = lambda do |host, **options|
+            error = nil
+            begin
+              check_tls.call(host, **options)
+            rescue Trilogy::SSLError => e
+              error = e
+            end
+            raise "#{host} was not refused with #{options}: #{error.inspect}" unless error&.message.to_s.include?('certificate verify failed')
+          end
+
+          [Trilogy::SSL_VERIFY_CA, Trilogy::SSL_VERIFY_IDENTITY].each do |mode|
+            check_tls.call('localhost', ssl_mode: mode, ssl_ca: 'ca.crt')
+            check_refused.call('localhost', ssl_mode: mode, ssl_ca: 'other.crt')
+            check_refused.call('localhost', ssl_mode: mode)
+          end
+
+          # Only SSL_VERIFY_IDENTITY compares the name in the certificate.
+          check_tls.call('127.0.0.1', ssl_mode: Trilogy::SSL_VERIFY_CA, ssl_ca: 'ca.crt')
+          check_refused.call('127.0.0.1', ssl_mode: Trilogy::SSL_VERIFY_IDENTITY, ssl_ca: 'ca.crt')
+          EOF
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

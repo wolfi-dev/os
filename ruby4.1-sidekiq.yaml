@@ -1,0 +1,299 @@
+# Generated from https://github.com/sidekiq/sidekiq
+package:
+  name: ruby4.1-sidekiq
+  version: "8.1.8"
+  epoch: 0
+  description: Simple, efficient background processing for Ruby.
+  copyright:
+    - license: LGPL-3.0-or-later
+    - license: MIT
+      paths:
+        - "*/web/assets/javascripts/chart*.min.js" # Chart.js and an adapter for dates
+  dependencies:
+    runtime:
+      - busybox # wc counts the rows of a CSV file
+      - git # names the last commit, for a mark of a deployment without a label
+      - ruby${{vars.rubyMM}}-concurrent-ruby
+      - ruby${{vars.rubyMM}}-connection_pool
+      - ruby${{vars.rubyMM}}-rack>=3.2 # sidekiq.gemspec needs rack >= 3.2, and the rack-2.2 package provides this name too
+      - ruby${{vars.rubyMM}}-redis-client
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 4Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 1b9e2c30c168a1733c748872fce813f0c7938d6d
+      repository: https://github.com/sidekiq/sidekiq
+      tag: v${{package.version}}
+
+  - uses: ruby/unlock-spec
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: sidekiq
+  glibc-version: "2.44"
+  # Valkey stream for the server that the test starts.
+  valkey-version: "9.2"
+
+update:
+  enabled: true
+  github:
+    identifier: sidekiq/sidekiq
+    strip-prefix: v
+    use-tag: true
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby${{vars.rubyMM}}-bundler # kiq loads the gems that a Gemfile names
+        - valkey-${{vars.valkey-version}}
+        - valkey-${{vars.valkey-version}}-cli
+    environment:
+      REDIS_URL: redis://127.0.0.1:6390/0
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          sidekiq
+          sidekiq/api
+          sidekiq/web
+    - uses: test/tw/ver-check
+      with:
+        bins: sidekiq
+    - uses: test/tw/ver-check
+      with:
+        bins: sidekiqmon
+        version-flag: version
+    - name: Show the options, and refuse to start without an application
+      runs: |
+        # Sidekiq ends with 1 after it has shown its options.
+        rc=0
+        sidekiq --help > help.txt 2>&1 || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F -e '--concurrency' help.txt
+        rc=0
+        sidekiq > output.txt 2>&1 || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'Please point Sidekiq to a Rails application or a Ruby file' output.txt
+    - name: Start the server that keeps the jobs
+      uses: test/service/redis
+      with:
+        action: start
+        port: "6390"
+    - name: Run a job, a job that fails, and keep one for later
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          cat <<'EOF' > /tmp/worker.rb
+          # The program that adds the jobs loads this file too.
+          File.write('/tmp/sidekiq.pid', Process.pid) if Sidekiq.server?
+
+          class Sum
+            include Sidekiq::Job
+
+            def perform(first, second) = Sidekiq.redis { |redis| redis.call('LPUSH', 'sums', first + second) }
+          end
+
+          class Broken
+            include Sidekiq::Job
+            sidekiq_options retry: false
+
+            def perform = raise('broken on purpose')
+          end
+          EOF
+        start: /usr/bin/sidekiq -r /tmp/worker.rb -c 1
+        expected_output: |
+          Running in ruby
+        # The defaults that a Ruby program can print, and how Ruby reports an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Error:
+          Error)
+        post: |
+          ruby <<'EOF'
+          require 'sidekiq'
+          require '/tmp/worker.rb'
+
+          Sum.perform_async(2, 3)
+          Broken.perform_async
+          Sum.perform_in(3600, 1, 1)
+          EOF
+          sum=$(timeout 15 valkey-cli -p 6390 BLPOP sums 10)
+          echo "$sum" | grep -Fx 5
+
+          # The server adds up its counters every ten seconds.
+          tries=0
+          until sidekiqmon overview > overview.txt && grep -Fx '  Processed: 2' overview.txt; do
+            tries=$((tries + 1))
+            if [ "$tries" -eq 30 ]; then
+              cat overview.txt
+              exit 1
+            fi
+            sleep 1
+          done
+          grep -Fx '     Failed: 1' overview.txt
+          grep -Fx '  Scheduled: 1' overview.txt
+          sidekiqmon processes > processes.txt
+          grep -Fx -e '---- Processes (1) ----' processes.txt
+          grep -Fx '   Queues: default' processes.txt
+          sidekiqmon queues > queues.txt
+          grep -E '^default +0 ' queues.txt
+          sidekiqmon colors > unknown.txt
+          grep -Fx "I don't know how to check the status of 'colors'!" unknown.txt
+
+          # error_strings are looked for before post runs, so read the log again.
+          log=$(readlink "/proc/$(cat /tmp/sidekiq.pid)/fd/1")
+          grep -F 'broken on purpose (RuntimeError)' "$log"
+          if grep -vF 'broken on purpose (RuntimeError)' "$log" | grep -E "ERROR|FAIL|FATAL|Error[:)]"; then
+            echo "the server logged an error while it ran the jobs"
+            exit 1
+          fi
+    - name: Stop the server that keeps the jobs
+      uses: test/service/redis
+      with:
+        action: stop
+    - name: Look at a queue in the web page, and empty it
+      uses: test/service/redis
+      with:
+        run: |
+          ruby <<'EOF'
+          require 'rack'
+          require 'sidekiq'
+          require 'sidekiq/web'
+
+          Sidekiq::Client.push('class' => 'Greeting', 'args' => ['ruby'])
+          web = Rack::MockRequest.new(Sidekiq::Web)
+          queue = Sidekiq::Queue.new
+          # The page keeps the visitor's language in the session, which a Rack application has to provide.
+          session = { 'rack.session' => {} }
+
+          { '/' => 'Sidekiq', '/queues/default' => 'Greeting', '/stylesheets/style.css' => 'font' }.each do |path, text|
+            response = web.get(path, session)
+            raise "#{path}: #{response.status}" unless response.status == 200 && response.body.include?(text)
+          end
+          raise 'a page that is not there' unless web.get('/nowhere', session).status == 404
+
+          # Only a page of the same site may change something.
+          response = web.post('/queues/default', session)
+          raise "from elsewhere: #{response.status}" unless [response.status, response.body, queue.size] == [403, 'Forbidden', 1]
+          response = web.post('/queues/default', session.merge('HTTP_SEC_FETCH_SITE' => 'same-origin'))
+          raise "from this site: #{response.status}" unless [response.status, queue.size] == [302, 0]
+          EOF
+    - name: Mark a deployment with the last commit, or with a label
+      uses: test/service/redis
+      with:
+        run: |
+          git init -q project
+          cd project
+          git -c user.name=Ada -c user.email=ada@example.com commit -q --allow-empty -m 'Greet in French'
+          commit=$(git log -1 --format=%h)
+          COMMIT=$commit ruby <<'EOF'
+          require 'sidekiq'
+          require 'sidekiq/deploy'
+
+          # A deployment has one mark a minute, so the marks are set a minute apart.
+          now = Time.now.utc
+          noon = Time.utc(now.year, now.month, now.day, 12)
+          deploy = Sidekiq::Deploy.new
+          deploy.mark!(at: noon)
+          deploy.mark!(at: noon + 60, label: 'by hand')
+          deploy.mark!(at: noon + 60, label: 'too late')
+          marks = deploy.fetch(noon.to_date).values
+          raise "marks: #{marks}" unless marks == ["#{ENV.fetch('COMMIT')} Greet in French", 'by hand']
+          EOF
+    - name: Keep jobs in memory while a program is tested
+      runs: |
+        cat <<'EOF' > greeting.rb
+        class Greeting
+          include Sidekiq::Job
+
+          def perform(name) = puts("hello #{name}")
+        end
+        EOF
+        ruby <<'EOF' > output.txt
+        require 'sidekiq'
+        require './greeting'
+
+        # Sidekiq logs to the standard output, where the jobs write too.
+        Sidekiq.default_configuration.logger = Logger.new($stderr)
+        Sidekiq.testing!(:fake) do
+          Greeting.perform_async('ada')
+          puts "jobs: #{Greeting.jobs.size}"
+          Greeting.drain
+        end
+        Sidekiq.testing!(:inline) { Greeting.perform_async('alan') }
+        EOF
+        printf 'jobs: 1\nhello ada\nhello alan\n' > expected.txt
+        diff expected.txt output.txt
+
+        # The older way to ask for it still works, with a warning.
+        ruby -r sidekiq/testing -r ./greeting -e 'Greeting.perform_async("grace"); Greeting.drain' > output.txt 2> warning.txt
+        grep -Fx 'hello grace' output.txt
+        grep -F 'will be removed in Sidekiq 9.0' warning.txt
+    - name: Count the rows of a CSV file for a job that goes through them
+      runs: |
+        printf 'name,age\nada,36\nalan,41\ngrace,85\n' > people.csv
+        ruby <<'EOF'
+        require 'csv'
+        require 'sidekiq'
+        require 'sidekiq/job/iterable/csv_enumerator'
+
+        people = Sidekiq::Job::Iterable::CsvEnumerator.new(CSV.open('people.csv', headers: true))
+        rows = people.rows(cursor: 1)
+        raise "rows: #{rows.size}" unless rows.size == 3
+        raise "after the first row: #{rows.first}" unless rows.first.first['name'] == 'alan'
+        size = people.batches(cursor: 0, batch_size: 2).size
+        raise "batches: #{size}" unless size == 2
+
+        begin
+          Sidekiq::Job::Iterable::CsvEnumerator.new([['ada', 36]])
+        rescue ArgumentError => e
+          error = e.message
+        end
+        raise "a list in place of a CSV file: #{error.inspect}" unless error == 'CsvEnumerator.new takes CSV object'
+        EOF
+    - name: Ask for the gem that draws in a terminal
+      runs: |
+        # kiq draws with the gem ratatui_ruby, which is not packaged. Without it, kiq can only say what it needs.
+        cat <<'EOF' > Gemfile
+        source 'https://rubygems.org'
+        gem 'sidekiq'
+        EOF
+        rc=0
+        bundle exec kiq > output.txt 2>&1 || rc=$?
+        [ "$rc" -eq 1 ]
+        grep -F 'ratatui_ruby is not part of the bundle' output.txt
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

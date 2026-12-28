@@ -1,0 +1,117 @@
+# Generated from https://github.com/rack/rack-session
+package:
+  name: ruby4.1-rack-session
+  version: "2.1.2"
+  epoch: 0
+  description: A session implementation for Rack.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-base64
+      - ruby${{vars.rubyMM}}-rack>=3 # rack-session.gemspec needs rack >= 3, and the rack-2.2 package provides this name too
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/rack/rack-session.git
+      expected-commit: 504367b59caf7ec78127785cc6351f46be14f8ca
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: rack-session
+  glibc-version: "2.44"
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        package: rack-session
+        require: |
+          rack/session
+          rack/session/abstract/id
+          rack/session/cookie
+          rack/session/pool
+    - name: Keep a session in a cookie and in memory
+      runs: |
+        ruby <<'EOF'
+        require 'rack'
+        require 'rack/mock_request'
+        require 'rack/session'
+
+        check = ->(what, found, expected) { raise "#{what}: #{found.inspect}" unless found == expected }
+        counter = ->(env) { [200, {}, [(env['rack.session']['count'] = env['rack.session']['count'].to_i + 1).to_s]] }
+        cookie_of = ->(response) { response['set-cookie'].split(';').first }
+        # What anyone who has the cookie can read in it.
+        data_of = ->(cookie) { Rack::Utils.unescape(cookie.delete_prefix('rack.session=')).unpack1('m') }
+
+        request = Rack::MockRequest.new(Rack::Session::Cookie.new(counter, secrets: ['a' * 64]))
+        first = request.get('/')
+        cookie = cookie_of.call(first)
+        check.call('first visit', first.body, '1')
+        check.call('second visit', request.get('/', 'HTTP_COOKIE' => cookie).body, '2')
+        raise "the session is readable: #{cookie}" if data_of.call(cookie).include?('count')
+
+        # The data of a session that is only encoded is found in the same way.
+        coder = Rack::Session::Cookie::Base64::JSON.new
+        encoded = Rack::MockRequest.new(Rack::Session::Cookie.new(counter, coder: coder, let_coder_handle_secure_encoding: true))
+        plain = data_of.call(cookie_of.call(encoded.get('/')))
+        raise "an encoded session: #{plain.inspect}" unless plain.include?('"count":1')
+
+        changed = cookie.dup
+        changed[-10] = changed[-10] == 'A' ? 'B' : 'A'
+        response = request.get('/', 'HTTP_COOKIE' => changed)
+        check.call('a changed cookie', response.body, '1')
+        raise "log: #{response.errors.inspect}" unless response.errors.include?('Session cookie encryptor error: ')
+
+        # A new secret in front of the old one still reads the old cookies.
+        rotated = Rack::MockRequest.new(Rack::Session::Cookie.new(counter, secrets: ['b' * 64, 'a' * 64]))
+        check.call('a rotated secret', rotated.get('/', 'HTTP_COOKIE' => cookie).body, '2')
+        other = Rack::MockRequest.new(Rack::Session::Cookie.new(counter, secrets: ['b' * 64]))
+        check.call('another secret', other.get('/', 'HTTP_COOKIE' => cookie).body, '1')
+        begin
+          Rack::Session::Cookie.new(counter, secrets: ['short'])
+        rescue ArgumentError => e
+          error = e.message
+        end
+        raise "a short secret: #{error.inspect}" unless error.to_s.include?('invalid secret')
+
+        request = Rack::MockRequest.new(Rack::Session::Pool.new(counter))
+        cookie = cookie_of.call(request.get('/'))
+        check.call('in memory', request.get('/', 'HTTP_COOKIE' => cookie).body, '2')
+        check.call('an unknown session', request.get('/', 'HTTP_COOKIE' => 'rack.session=unknown').body, '1')
+        EOF
+
+update:
+  enabled: true
+  github:
+    identifier: rack/rack-session
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

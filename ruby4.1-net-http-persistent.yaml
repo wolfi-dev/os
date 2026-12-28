@@ -1,0 +1,182 @@
+package:
+  name: ruby4.1-net-http-persistent
+  version: "4.0.8"
+  epoch: 0
+  description: Manages persistent connections using Net::HTTP including a thread pool for connecting to multiple hosts.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-connection_pool
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - glibc-locale-en
+      - ruby${{vars.rubyMM}}-connection_pool # upstream-tests: runtime dependency, loaded by the tests
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+  environment:
+    LANG: en_US.UTF-8
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 66bf49c4cb990b7a5b2a38006bac05da7582796d
+      repository: https://github.com/drbrain/net-http-persistent
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+
+vars:
+  gem: net-http-persistent
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  git:
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          net/http/persistent
+    - name: Send two requests over one connection
+      runs: |
+        ruby <<'EOF'
+        require 'net/http/persistent'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        port = server.addr[1]
+        connections = 0
+        Thread.new do
+          loop do
+            client = server.accept
+            connections += 1
+            while (line = client.gets)
+              nil until [nil, "\r\n"].include?(client.gets)
+              path = line.split[1]
+              client.write "HTTP/1.1 200 OK\r\nContent-Length: #{path.bytesize}\r\n\r\n#{path}"
+            end
+            client.close
+          end
+        end
+
+        http = Net::HTTP::Persistent.new(name: 'test')
+        http.open_timeout = http.read_timeout = 10
+        %w[/first /second].each do |path|
+          response = http.request(URI("http://127.0.0.1:#{port}#{path}"))
+          raise "response: #{response.code} #{response.body}" unless response.code == '200' && response.body == path
+        end
+        raise "connections: #{connections}" unless connections == 1
+
+        http.reload
+        http.request(URI("http://127.0.0.1:#{port}/third"))
+        raise "connections after a reload: #{connections}" unless connections == 2
+
+        server.close
+        http.reload
+        begin
+          http.request(URI("http://127.0.0.1:#{port}/"))
+        rescue Net::HTTP::Persistent::Error => e
+          error = e.message
+        end
+        raise "closed port: #{error.inspect}" unless error.to_s.include?("connection refused: 127.0.0.1:#{port}")
+
+        http.shutdown
+        begin
+          http.request(URI("http://127.0.0.1:#{port}/"))
+        rescue ConnectionPool::PoolShuttingDownError
+          refused = true
+        end
+        raise 'a request was sent after shutdown' unless refused
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'net/http/persistent'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, ca_file: nil|
+          http = Net::HTTP::Persistent.new(name: 'test')
+          http.open_timeout = http.read_timeout = 10
+          http.ca_file = ca_file if ca_file
+          http.request(URI(url + path)).body
+        end
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            get.call('/untrusted', **ssl)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb

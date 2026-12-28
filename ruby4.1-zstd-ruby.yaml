@@ -1,0 +1,117 @@
+package:
+  name: ruby4.1-zstd-ruby
+  version: "2.1.0"
+  epoch: 0
+  description: Ruby binding for zstd, the Zstandard compression library
+  copyright:
+    - license: BSD-3-Clause
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-concurrent-ruby
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+      - zstd-dev
+
+vars:
+  gem: zstd-ruby
+  glibc-version: "2.44"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: ff12dbbba2b584ef0d6f314d1d11ab0194769de3
+      repository: https://github.com/SpringMT/zstd-ruby
+      tag: v${{package.version}}
+
+  # The gem brings a copy of zstd. Use the packaged library in its place.
+  - runs: git rm -rq ext/zstdruby/libzstd
+
+  - uses: patch
+    with:
+      patches: system-zstd.patch
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+update:
+  enabled: true
+  github:
+    identifier: SpringMT/zstd-ruby
+    strip-prefix: v
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: zstd-ruby
+    - uses: test/tw/ldd-check
+    - name: Compress and decompress
+      runs: |
+        ruby <<'EOF'
+        require 'zstd-ruby'
+
+        check = ->(what, found, expected) { raise "#{what}: #{found.inspect}" unless found == expected }
+
+        text = "a line of text\n" * 10_000
+        [1, 3, 19].each do |level|
+          packed = Zstd.compress(text, level: level)
+          raise "level #{level}: #{packed.bytesize} bytes" unless packed.bytesize < 1000
+          check.call("magic number at level #{level}", packed.byteslice(0, 4).bytes, [0x28, 0xb5, 0x2f, 0xfd])
+          raise "level #{level}: another text" unless Zstd.decompress(packed) == text
+        end
+
+        stream = Zstd::StreamingCompress.new
+        stream << 'abc' << 'def'
+        packed = stream.flush
+        packed << stream.compress('ghi')
+        packed << stream.finish
+        check.call('stream', Zstd.decompress(packed), 'abcdefghi')
+        stream = Zstd::StreamingDecompress.new
+        check.call('in two parts', stream.decompress(packed[0, 10]) + stream.decompress(packed[10..]), 'abcdefghi')
+
+        dictionary = 'the same words in each message, '
+        packed = Zstd.compress("#{dictionary}and one more", dict: dictionary)
+        check.call('dictionary', Zstd.decompress(packed, dict: dictionary), "#{dictionary}and one more")
+
+        packed = Zstd.compress(text)
+        note = Zstd.write_skippable_frame('', 'a note')
+        check.call('skippable frame', Zstd.read_skippable_frame(note + packed), 'a note')
+        check.call('no skippable frame', Zstd.read_skippable_frame(packed), nil)
+        raise 'another text behind the skippable frame' unless Zstd.decompress(note + packed) == text
+
+        { 'cut short' => packed[0, packed.bytesize / 2], 'not packed' => 'this is not compressed' }.each do |what, broken|
+          Zstd.decompress(broken)
+        rescue RuntimeError
+          next
+        else
+          raise "accepted: #{what}"
+        end
+
+        raise 'the packaged zstd is not in use' unless File.read('/proc/self/maps').include?('/libzstd.so.1')
+        EOF
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

@@ -1,0 +1,126 @@
+package:
+  name: ruby4.1-cool.io
+  version: "1.11.0"
+  epoch: 0
+  description: Cool.io provides a high performance event framework for Ruby which uses the libev C library
+  copyright:
+    - license: MIT
+    - license: (BSD-2-Clause OR GPL-2.0-or-later)
+      paths:
+        - "*/ext/libev/*"
+        - "*/cool.io_ext.so" # libev is compiled in
+  dependencies:
+    runtime:
+      - ruby-${{vars.rubyMM}}
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: cool.io
+  glibc-version: "2.44"
+
+pipeline:
+  # This package makes use of `git ls-files` in it's gemspec so the git repo
+  # must be checked out in order for the gem to build with all files.
+  - uses: git-checkout
+    with:
+      destination: ${{vars.gem}}
+      expected-commit: 9424acab1fcd3777d56c60c2091ff643ad3f8b8a
+      repository: https://github.com/tarcieri/cool.io.git
+      tag: v${{package.version}}
+
+  - working-directory: ${{vars.gem}}
+    pipeline:
+      - uses: ruby/build
+        with:
+          gem: ${{vars.gem}}
+      # This compiles the gem's own copy of libev, not the libev package. The copy is patched to release Ruby's lock
+      # while it waits for events. With the packaged libev, a waiting event loop would stop every other thread.
+      - uses: ruby/install
+        with:
+          gem: ${{vars.gem}}
+          version: ${{package.version}}
+      - uses: ruby/clean
+
+  # spec/dns_spec.rb resolves and connects to google.com:80 and expects a
+  # made-up .com name to fail resolution; the build has no network.
+  # TODO(upstream-tests bot): drop these once upstream stubs the resolver.
+  - uses: upstream-tests/ruby-test
+    with:
+      dir: ${{vars.gem}}
+      ignore: |
+        DNS connects to valid domains
+        DNS fires on_resolve_failed for invalid domains
+
+test:
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: The event loop runs a timer
+      runs: |
+        timeout 60 ruby <<'EOF'
+        require 'cool.io'
+
+        fired = 0
+        timer = Cool.io::TimerWatcher.new(0.1, false)
+        timer.on_timer do
+          fired += 1
+          timer.detach
+        end
+        loop = Cool.io::Loop.new
+        timer.attach(loop)
+        raise "the loop has no watcher" unless loop.has_active_watchers?
+
+        loop.run # returns once no watcher is attached
+        raise "the timer fired #{fired} times" unless fired == 1
+
+        once = Cool.io::TimerWatcher.new(0.1, false)
+        once.on_timer { fired += 1 }
+        once.attach(loop)
+        # One round may end just before the timer is due.
+        100.times { loop.run_once(0.1) if fired == 1 }
+        raise "the timer did not fire in run_once" unless fired == 2
+        EOF
+    - name: Other threads run while the event loop waits
+      runs: |
+        ruby <<'EOF'
+        require 'cool.io'
+
+        reader, writer = IO.pipe
+        found = nil
+        watcher = Cool.io::IOWatcher.new(reader)
+        watcher.on_readable { found = reader.read_nonblock(1) }
+        loop = Cool.io::Loop.new
+        watcher.attach(loop)
+
+        # The thread writes only once the loop waits. It cannot run if the loop keeps Ruby's lock.
+        main = Thread.current
+        Thread.new do
+          Thread.pass until main.status == 'sleep'
+          writer << 'x'
+        end
+        loop.run_once(10)
+        raise "read: #{found.inspect}" unless found == 'x'
+        EOF
+    - uses: test/tw/ldd-check
+
+update:
+  enabled: true
+  github:
+    identifier: tarcieri/cool.io
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

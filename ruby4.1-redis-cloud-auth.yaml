@@ -1,0 +1,136 @@
+package:
+  name: ruby4.1-redis-cloud-auth
+  version: "0.2.0"
+  epoch: 0
+  description: Rotating-token cloud identity authentication for Redis via redis-client middleware
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-logger
+      - ruby${{vars.rubyMM}}-redis-client
+
+environment:
+  contents:
+    packages:
+      - busybox
+      - git
+      - ruby${{vars.rubyMM}}-aws-eventstream # upstream-tests: aws-sigv4 loads it; named so that it is built first
+      - ruby${{vars.rubyMM}}-aws-sigv4 # upstream-tests: test requirement (wave 2 2026-11-24)
+      - ruby${{vars.rubyMM}}-logger # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-redis-client # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 862dd7d93c66d2779fe8258ba1f86947156ca1ce
+      repository: https://gitlab.com/gitlab-org/ruby/gems/redis-cloud-auth
+      tag: ${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+
+vars:
+  gem: redis-cloud-auth
+  # Valkey stream for the server that the test starts.
+  valkey-version: "9.2"
+
+update:
+  enabled: true
+  git: {}
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - valkey-${{vars.valkey-version}}
+        - valkey-${{vars.valkey-version}}-cli
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: redis_cloud_auth
+    # A local provider stands in for a cloud's token endpoint. Its tokens are the passwords of a user of the server.
+    - name: Log in with a token and renew it before it expires
+      uses: test/service/redis
+      with:
+        run: |
+          valkey-cli -u "$REDIS_URL" ACL SETUSER alice on '>token-1' '>token-2' '~*' '+@all'
+          ruby <<'EOF'
+          require 'redis_cloud_auth'
+          require 'stringio'
+
+          version = RedisCloudAuth::VERSION
+          raise "version: #{version}" unless version == '${{package.version}}'
+
+          # The first token expires in a minute, the following ones in an hour.
+          class Provider
+            attr_reader :calls, :expires_at
+
+            def initialize(prefix)
+              @prefix = prefix
+              @calls = 0
+            end
+
+            def call
+              @calls += 1
+              @expires_at = Time.now + (@calls == 1 ? 60 : 3600)
+              ['alice', "#{@prefix}-#{@calls}"]
+            end
+          end
+
+          log = StringIO.new
+          RedisCloudAuth.logger = Logger.new(log)
+          RedisCloudAuth.registry.register_provider(:local) { |descriptor| Provider.new(descriptor[:prefix]) }
+          RedisCloudAuth.register!
+
+          connect = lambda do |descriptor|
+            RedisClient.config(
+              url: ENV.fetch('REDIS_URL'), username: 'alice', timeout: 10,
+              # Sidekiq marshals its Redis configuration, so the credential must survive that.
+              password: Marshal.load(Marshal.dump(RedisCloudAuth.credential(descriptor))),
+              custom: { credentials_provider: descriptor }
+            ).new_client
+          end
+
+          good = { provider: :local, prefix: 'token' }
+          client = connect.call(good)
+          user = client.call('ACL', 'WHOAMI')
+          raise "user: #{user}" unless user == 'alice'
+          3.times { client.call('PING') }
+          calls = RedisCloudAuth.registry.fetch(good).calls
+          raise "the provider was asked #{calls} times, not twice" unless calls == 2
+          raise "log: #{log.string}" unless log.string.empty?
+
+          begin
+            connect.call({ provider: :local, prefix: 'wrong' }).call('PING')
+          rescue RedisClient::AuthenticationError => e
+            refused = e
+          end
+          raise 'the server accepted a wrong token' unless refused
+
+          begin
+            RedisCloudAuth.credential({ provider: :missing }).call
+          rescue RedisClient::CannotConnectError => e
+            unknown = e.message
+          end
+          raise "an unknown provider: #{unknown.inspect}" unless unknown.to_s.include?('unknown Redis credentials provider')
+          EOF

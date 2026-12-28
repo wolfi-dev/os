@@ -1,0 +1,176 @@
+package:
+  name: ruby4.1-async-http
+  version: "0.107.0"
+  epoch: 0
+  description: A HTTP client and server library.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-async
+      - ruby${{vars.rubyMM}}-async-pool
+      - ruby${{vars.rubyMM}}-io-endpoint
+      - ruby${{vars.rubyMM}}-io-stream
+      - ruby${{vars.rubyMM}}-protocol-http
+      - ruby${{vars.rubyMM}}-protocol-http1
+      - ruby${{vars.rubyMM}}-protocol-http2
+      - ruby${{vars.rubyMM}}-protocol-url
+      - ruby${{vars.rubyMM}}-traces
+      - ruby-${{vars.rubyMM}}
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: async-http
+  glibc-version: "2.44"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: ec1c8b3a1f12231ede105d93fdb3998b8fcb9d93
+      repository: https://github.com/socketry/async-http
+      tag: v${{package.version}}
+
+  - uses: ruby/unlock-spec
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+    - name: Requests to a server in the same reactor
+      runs: |
+        ruby <<'EOF'
+        require 'async'
+        require 'async/http/server'
+        require 'async/http/client'
+        require 'async/http/endpoint'
+        require 'protocol/http/response'
+
+        app = proc do |request|
+          if request.method == 'GET'
+            Protocol::HTTP::Response[200, {}, ["Hello, #{request.path}!"]]
+          else
+            Protocol::HTTP::Response[405, {}, ['Method Not Allowed']]
+          end
+        end
+
+        endpoint = Async::HTTP::Endpoint.parse('http://127.0.0.1:9292')
+        # The socket listens before the first request, so nothing has to wait for the server.
+        bound = endpoint.bound
+        answers = []
+        Async do |task|
+          server = Async::HTTP::Server.new(app, bound, protocol: endpoint.protocol, scheme: endpoint.scheme)
+          server_task = task.async { server.run }
+
+          task.with_timeout(30) do
+            Async::HTTP::Client.open(endpoint) do |client|
+              answers << client.get('/world').then { |response| [response.status, response.read] }
+              answers << client.post('/world').then { |response| [response.status, response.read] }
+            end
+          end
+        ensure
+          server_task&.stop
+          bound.close
+        end.wait
+        raise "answers: #{answers.inspect}" unless answers == [[200, 'Hello, /world!'], [405, 'Method Not Allowed']]
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'async'
+        require 'async/http/client'
+        require 'async/http/endpoint'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, **options|
+          endpoint = Async::HTTP::Endpoint.parse("#{url}#{path}", **options)
+          Sync do |task|
+            task.with_timeout(30) { Async::HTTP::Client.open(endpoint, retries: 0) { |client| client.get(path).read } }
+          end
+        end
+        trust = lambda do |file|
+          OpenSSL::SSL::SSLContext.new.tap { |client_context| client_context.set_params(ca_file: file) }
+        end
+        body = get.call('/trusted', ssl_context: trust.call('ca.crt'))
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        # Without a context of its own the endpoint asks the certificates of the system.
+        [{ ssl_context: trust.call('other.crt') }, {}].each do |options|
+          error = nil
+          begin
+            get.call('/untrusted', **options)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{options}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: socketry/async-http
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

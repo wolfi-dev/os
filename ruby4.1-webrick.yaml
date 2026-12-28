@@ -1,0 +1,188 @@
+package:
+  name: ruby4.1-webrick
+  version: "1.9.2"
+  epoch: 0
+  description: WEBrick is an HTTP server toolkit that can be configured as an HTTPS server, a proxy server, and a virtual-host server.
+  copyright:
+    - license: Ruby
+    - license: BSD-2-Clause
+  dependencies:
+    runtime:
+      - ruby-${{vars.rubyMM}}
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: webrick
+  glibc-version: "2.44"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: b1684cecf9eb87cb2ae20fd52fbb80cf3e859c8a
+      repository: https://github.com/ruby/webrick
+      tag: v${{package.version}}
+
+  # Our Ruby is built with OPENSSL_NO_DH, so its SSLContext has no
+  # tmp_dh_callback=, which WEBrick calls for every HTTPS server.
+  - uses: patch
+    with:
+      patches: optional-dh-callback.patch
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+update:
+  enabled: true
+  github:
+    identifier: ruby/webrick
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - curl
+        - openssl
+        - wait-for-it
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: |
+          webrick
+          webrick/accesslog
+          webrick/cgi
+          webrick/compat
+          webrick/config
+          webrick/cookie
+          webrick/htmlutils
+          webrick/httpauth
+          webrick/httpproxy
+          webrick/httprequest
+          webrick/httpresponse
+          webrick/https
+          webrick/httpserver
+          webrick/httpservlet
+          webrick/httpstatus
+          webrick/httputils
+          webrick/httpversion
+          webrick/log
+          webrick/server
+          webrick/ssl
+          webrick/utils
+          webrick/version
+          webrick/httpauth/basicauth
+          webrick/httpauth/digestauth
+          webrick/httpauth/htdigest
+          webrick/httpauth/htgroup
+          webrick/httpauth/htpasswd
+          webrick/httpauth/userdb
+          webrick/httpservlet/abstract
+          webrick/httpservlet/cgihandler
+          webrick/httpservlet/erbhandler
+          webrick/httpservlet/prochandler
+    - name: Serve files over HTTP and HTTPS and ask for a password
+      uses: test/daemon-check-output
+      with:
+        setup: |
+          mkdir -p /tmp/tls /tmp/www
+          echo 'Hello from a file' > /tmp/www/hello.txt
+          cd /tmp/tls
+          # ca signs the certificate of the server, other signs nothing.
+          for ca in ca other; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+          done
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+          cat <<'EOF' > /tmp/server.rb
+          require 'webrick/https'
+
+          File.write('/tmp/webrick.pid', Process.pid.to_s)
+          options = { BindAddress: '127.0.0.1', DocumentRoot: '/tmp/www' }
+          http = WEBrick::HTTPServer.new(Port: 8080, **options)
+          http.mount_proc('/sum') do |request, response|
+            response.body = request.query.values_at('a', 'b').sum(&:to_i).to_s
+          end
+          http.mount_proc('/private') do |request, response|
+            WEBrick::HTTPAuth.basic_auth(request, response, 'private') { |*login| login == %w[wolfi secret] }
+            response.body = 'only for wolfi'
+          end
+          https = WEBrick::HTTPServer.new(
+            Port: 8443, SSLEnable: true,
+            SSLCertificate: OpenSSL::X509::Certificate.new(File.read('/tmp/tls/server.crt')),
+            SSLPrivateKey: OpenSSL::PKey.read(File.read('/tmp/tls/server.key')), **options
+          )
+          trap('TERM') { [http, https].each(&:shutdown) }
+          [http, https].map { |server| Thread.new { server.start } }.each(&:join)
+          EOF
+        start: /usr/bin/ruby /tmp/server.rb
+        expected_output: |
+          WEBrick::HTTPServer#start: pid=
+        # The defaults that a Ruby program can print, and how Ruby reports an exception.
+        error_strings: |
+          ERROR
+          FAIL
+          FATAL
+          Gem::MissingSpecError
+          command not found
+          Address already in use
+          Error:
+          Error)
+        post: |
+          wait-for-it 127.0.0.1:8080 -t 10
+          http() { curl --silent --show-error --max-time 10 "$@"; }
+
+          body=$(http --fail http://127.0.0.1:8080/hello.txt)
+          test "$body" = "Hello from a file"
+          type=$(http --fail --output /dev/null -w '%{content_type}' http://127.0.0.1:8080/hello.txt)
+          test "$type" = "text/plain"
+          body=$(http --fail 'http://127.0.0.1:8080/sum?a=40&b=2')
+          test "$body" = 42
+          code=$(http --output /dev/null -w '%{http_code}' http://127.0.0.1:8080/missing.txt)
+          test "$code" = 404
+
+          private=http://127.0.0.1:8080/private
+          code=$(http --output /dev/null -w '%{http_code}' $private)
+          test "$code" = 401
+          code=$(http --output /dev/null -w '%{http_code}' --user wolfi:wrong $private)
+          test "$code" = 401
+          body=$(http --fail --user wolfi:secret $private)
+          test "$body" = "only for wolfi"
+
+          body=$(http --fail --cacert /tmp/tls/ca.crt https://localhost:8443/hello.txt)
+          test "$body" = "Hello from a file"
+          status=0
+          http --cacert /tmp/tls/other.crt https://localhost:8443/hello.txt || status=$?
+          test "$status" = 60 # curl does not know the CA that signed the certificate
+
+          # error_strings are looked for before post runs, so read the log again.
+          log=$(readlink "/proc/$(cat /tmp/webrick.pid)/fd/2")
+          grep -F '"GET /sum?a=40&b=2 HTTP/1.1" 200' "$log"
+          expected="'/missing.txt' not found|HTTPStatus::Unauthorized|alert unknown ca"
+          if grep -E "ERROR|FAIL|FATAL|Error[:)]" "$log" | grep -vE "$expected"; then
+            echo "the server logged an error while it served the requests"
+            exit 1
+          fi

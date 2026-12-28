@@ -1,0 +1,164 @@
+package:
+  name: ruby4.1-elastic-transport
+  version: "8.6.2"
+  epoch: 0
+  description: |
+    Low level Ruby client for Elastic. See the `elasticsearch` or `elastic-enterprise-search` gems for full integration.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-faraday
+      - ruby${{vars.rubyMM}}-multi_json
+  resources:
+    cpu: "1"
+  test-resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/elastic/elastic-transport-ruby.git
+      tag: v${{package.version}}
+      expected-commit: 2863d091283a4c20f9145cb0e284673a25438607
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: elastic-transport
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-net-http
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: elastic/transport
+    - name: Send requests to a local server and to a closed port
+      runs: |
+        cat <<'EOF' > /tmp/test.rb
+        require 'socket'
+        require 'elastic/transport'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        request = nil
+        thread = Thread.new do
+          client = server.accept
+          request = client.gets.chomp
+          nil until [nil, "\r\n"].include?(client.gets)
+          body = '{"status":"green"}'
+          client.write "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\n" \
+                       "Connection: close\r\n\r\n#{body}"
+          client.close
+        end
+
+        client = Elastic::Transport::Client.new(hosts: [{ host: '127.0.0.1', port: server.addr[1] }])
+        response = client.perform_request('GET', '/_cluster/health', { level: 'shards' })
+        raise 'the server did not finish' unless thread.join(10)
+        raise "request: #{request.inspect}" unless request == 'GET /_cluster/health?level=shards HTTP/1.1'
+        raise "status: #{response.status}" unless response.status == 200
+        raise "body: #{response.body.inspect}" unless response.body == { 'status' => 'green' }
+
+        server.close
+        begin
+          client.perform_request('GET', '/')
+        rescue Elastic::Transport::Transport::Error => e
+          error = e
+        end
+        raise "a request to a closed port: #{error.inspect}" unless error&.message&.include?('Connection refused')
+        EOF
+        ruby /tmp/test.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'elastic/transport'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, **ssl|
+          host = { host: '127.0.0.1', port: server.addr[1], scheme: 'https' }
+          options = { ssl: ssl, request: { timeout: 10 } }
+          Elastic::Transport::Client.new(hosts: [host], transport_options: options).perform_request('GET', path).body
+        end
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            get.call('/untrusted', **ssl)
+          rescue Elastic::Transport::Transport::Error, Faraday::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: elastic/elastic-transport-ruby
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

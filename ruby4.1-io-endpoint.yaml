@@ -1,0 +1,156 @@
+package:
+  name: ruby4.1-io-endpoint
+  version: "0.19.0"
+  epoch: 0
+  description: A Ruby gem providing endpoint abstractions for network clients and servers.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: ff92fd4e26612e6ecd9d286ed19030a893aa3664
+      repository: https://github.com/socketry/io-endpoint
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: io-endpoint
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-async
+        - ruby${{vars.rubyMM}}-io-stream
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: io/endpoint
+    - name: Connect to a bound endpoint over TCP and over a Unix socket
+      runs: |
+        timeout 30 ruby <<'EOF'
+        require 'io/endpoint'
+        require 'io/endpoint/host_endpoint'
+        require 'io/endpoint/unix_endpoint'
+
+        [IO::Endpoint.tcp('127.0.0.1', 0), IO::Endpoint.unix('/tmp/test.sock')].each do |endpoint|
+          bound = endpoint.bound
+          address = bound.local_address_endpoint
+          client = address.connect
+          peer, = bound.sockets.first.accept
+          client.write 'ping'
+          client.close
+          received = peer.read
+          raise "#{endpoint} received #{received.inspect}" unless received == 'ping'
+          peer.close
+          bound.close
+
+          begin
+            address.connect
+            raise "#{endpoint} still accepts connections after its end"
+          rescue Errno::ECONNREFUSED, Errno::ENOENT
+          end
+        end
+        EOF
+    - name: Accept a TLS client that trusts the CA, and no other
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'io/endpoint'
+        require 'io/endpoint/host_endpoint'
+        require 'io/endpoint/ssl_endpoint'
+
+        server_context = OpenSSL::SSL::SSLContext.new
+        server_context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        server_context.key = OpenSSL::PKey.read(File.read('server.key'))
+        bound = IO::Endpoint.ssl('127.0.0.1', 0, ssl_context: server_context).bound
+        port = bound.sockets.first.to_io.local_address.ip_port
+
+        received = []
+        Thread.new do
+          loop do
+            peer, = bound.sockets.first.accept
+            peer.start
+            received << peer.gets
+            peer.puts 'pong'
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            peer&.close
+          end
+        end
+
+        ask = lambda do |ca_file, hostname|
+          context = OpenSSL::SSL::SSLContext.new
+          context.set_params(ca_file: ca_file)
+          IO::Endpoint.ssl('127.0.0.1', port, ssl_context: context, hostname: hostname).connect do |socket|
+            socket.puts 'ping'
+            socket.gets
+          end
+        end
+        answer = ask.call('ca.crt', 'localhost')
+        raise "answer over TLS: #{answer.inspect}" unless answer == "pong\n"
+
+        { %w[other.crt localhost] => 'certificate verify failed', %w[ca.crt example.com] => 'hostname mismatch' }.each do |arguments, reason|
+          error = nil
+          begin
+            ask.call(*arguments)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "#{arguments.inspect}: #{error.inspect}" unless error&.message.to_s.include?(reason)
+        end
+        raise "lines that reached the server: #{received.inspect}" unless received == ["ping\n"]
+        EOF
+        timeout 30 ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: socketry/io-endpoint
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

@@ -1,0 +1,127 @@
+package:
+  name: ruby4.1-http_parser.rb
+  version: "0.8.1"
+  epoch: 0
+  description: Ruby bindings to https://github.com/joyent/http-parser and https://github.com/http-parser/http-parser.java
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby-${{vars.rubyMM}}
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: http_parser.rb
+  glibc-version: "2.44"
+
+pipeline:
+  # This package makes use of `git ls-files` in it's gemspec so the git repo
+  # must be checked out in order for the gem to build with all files.
+  - uses: git-checkout
+    with:
+      destination: ${{vars.gem}}
+      expected-commit: 944979d33c63a4dccafd4b2dca1dcca9f7608fb9
+      repository: https://github.com/tmm1/http_parser.rb.git
+      tag: v${{package.version}}
+
+  # The gem compiles http-parser into its extension. Its submodule names 2.8.1; this puts the last release there, which
+  # refuses requests that give their length in two ways. The http-parser package is not used, because its library is
+  # built without the strict mode: it accepts a header name with a space in it.
+  - uses: git-checkout
+    with:
+      destination: ${{vars.gem}}/ext/ruby_http_parser/vendor/http-parser
+      expected-commit: 2343fd6b5214b2ded2cdcf76de2bf60903bb90cd
+      repository: https://github.com/nodejs/http-parser
+      tag: v2.9.4
+
+  - working-directory: ${{vars.gem}}
+    pipeline:
+      # One example sends "Transfer-Encoding: identity" and a Content-Length. http-parser refuses that since 2.9.3,
+      # because two servers may read such a request differently. The patch makes the example expect the refusal.
+      # upstream-tests: tests only; installed files identical to a build without the patch at 0.8.1. Re-verify on a
+      # version bump.
+      - uses: patch
+        with:
+          patches: ../refused-request.patch
+      - uses: ruby/build
+        with:
+          gem: ${{vars.gem}}
+      - uses: ruby/install
+        with:
+          gem: ${{vars.gem}}
+          version: ${{package.version}}
+      - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+    with:
+      dir: ${{vars.gem}}
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: http/parser
+    - name: Parse a request that comes in two parts, and refuse malformed ones
+      runs: |
+        ruby <<'EOF'
+        require 'http/parser'
+
+        parser = HTTP::Parser.new
+        headers = nil
+        body = +''
+        complete = false
+        parser.on_headers_complete = proc { |parsed| headers = parsed; nil }
+        parser.on_body = proc { |chunk| body << chunk }
+        parser.on_message_complete = proc { complete = true }
+
+        parser << "POST /path/to/resource HTTP/1.1\r\nHost: example.com\r\nContent-Le"
+        raise 'half a request counts as complete' if headers || complete
+        parser << "ngth: 5\r\n\r\nhello"
+
+        raise "method: #{parser.http_method}" unless parser.http_method == 'POST'
+        raise "URL: #{parser.request_url}" unless parser.request_url == '/path/to/resource'
+        raise "version: #{parser.http_version}" unless parser.http_version == [1, 1]
+        raise "headers: #{headers}" unless headers == { 'Host' => 'example.com', 'Content-Length' => '5' }
+        raise "body: #{body}" unless body == 'hello'
+        raise 'the end of the request was not seen' unless complete
+
+        {
+          'no HTTP' => "this is not HTTP\r\n\r\n",
+          'a space in a header name' => "GET / HTTP/1.1\r\nHost : example.com\r\n\r\n",
+          'two lengths' => "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\nContent-Length: 5\r\n\r\nhello"
+        }.each do |what, request|
+          HTTP::Parser.new << request
+        rescue HTTP::Parser::Error
+          next
+        else
+          raise "accepted: #{what}"
+        end
+        EOF
+    - uses: test/tw/ldd-check
+
+update:
+  enabled: true
+  github:
+    identifier: tmm1/http_parser.rb
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

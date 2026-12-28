@@ -1,0 +1,119 @@
+package:
+  name: ruby4.1-oauth2
+  version: "2.1.0"
+  epoch: 0
+  description: A Ruby wrapper for the OAuth 2.0 protocol built with a similar style to the original OAuth spec.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-anonymous_loader
+      - ruby${{vars.rubyMM}}-auth-sanitizer
+      - ruby${{vars.rubyMM}}-faraday
+      - ruby${{vars.rubyMM}}-jwt
+      - ruby${{vars.rubyMM}}-logger
+      - ruby${{vars.rubyMM}}-multi_xml
+      - ruby${{vars.rubyMM}}-rack
+      - ruby${{vars.rubyMM}}-snaky_hash
+      - ruby${{vars.rubyMM}}-version_gem
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/ruby-oauth/oauth2
+      tag: v${{package.version}}
+      expected-commit: 33d0896e5454330d5b4eb8ede75b6073092609ce
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: oauth2
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+    # Faraday's test adapter answers in place of the authorization server.
+    - name: Exchange an authorization code for a token
+      runs: |
+        ruby <<'EOF'
+        require 'json'
+        require 'oauth2'
+        require 'uri'
+
+        requests = []
+        stubs = Faraday::Adapter::Test::Stubs.new do |stub|
+          stub.post('/oauth/token') do |env|
+            form = URI.decode_www_form(env.body).to_h
+            requests << [env.request_headers['Authorization'], form]
+            if form['code'] == 'good'
+              answer = { access_token: 'abc', token_type: 'Bearer', expires_in: 3600 }
+              [200, { 'Content-Type' => 'application/json' }, answer.to_json]
+            else
+              [400, { 'Content-Type' => 'application/json' }, { error: 'invalid_grant' }.to_json]
+            end
+          end
+        end
+        client = OAuth2::Client.new('id', 'secret', site: 'https://auth.example.com') do |builder|
+          builder.request :url_encoded
+          builder.adapter :test, stubs
+        end
+
+        callback = 'https://app.example.com/callback'
+        url = URI(client.auth_code.authorize_url(redirect_uri: callback, scope: 'read'))
+        raise "authorize URL: #{url}" unless "#{url.host}#{url.path}" == 'auth.example.com/oauth/authorize'
+        query = URI.decode_www_form(url.query).to_h
+        expected = { 'client_id' => 'id', 'redirect_uri' => callback, 'response_type' => 'code', 'scope' => 'read' }
+        raise "query: #{query.inspect}" unless query == expected
+
+        token = client.auth_code.get_token('good', redirect_uri: callback)
+        raise "token: #{token.token.inspect}" unless token.token == 'abc'
+        raise 'a new token counts as expired' if token.expired?
+        authorization, form = requests.last
+        raise "authorization: #{authorization}" unless authorization == "Basic #{['id:secret'].pack('m0')}"
+        raise "grant type: #{form.inspect}" unless form['grant_type'] == 'authorization_code'
+
+        header = OAuth2::AccessToken.new(client, 'sample_token').headers['Authorization']
+        raise "header of a token: #{header.inspect}" unless header == 'Bearer sample_token'
+
+        begin
+          client.auth_code.get_token('bad', redirect_uri: callback)
+        rescue OAuth2::Error => e
+          error = e
+        end
+        raise "a refused code: #{error.inspect}" unless error&.code == 'invalid_grant'
+        EOF
+
+update:
+  enabled: true
+  git:
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

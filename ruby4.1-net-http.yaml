@@ -1,0 +1,179 @@
+package:
+  name: ruby4.1-net-http
+  version: "0.11.1"
+  epoch: 0
+  description: "A rich library which can be used to build HTTP user-agents for Ruby"
+  copyright:
+    - license: BSD-2-Clause OR Ruby
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-net-protocol
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-net-protocol # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-test-unit-ruby-core # upstream-tests: test/lib/helper.rb requires core_assertions (Test::Unit::CoreAssertions)
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      repository: https://github.com/ruby/net-http
+      tag: v${{package.version}}
+      expected-commit: 3cb9df7c7bf4ec36ece9b94cfe412925295e377b
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  # The gate sets http_proxy, https_proxy, HTTP_PROXY and HTTPS_PROXY to a closed loopback port
+  # (127.0.0.1:9; no network at test time). The suite's clean_http_proxy_env removes only the
+  # lowercase http_proxy, so Net::HTTP still finds HTTP_PROXY: the proxy tests see a proxy, the
+  # https tests connect to 127.0.0.1:9 (ECONNREFUSED), and the failure-message test reaches the
+  # no_proxy check with a host object that has no start_with?.
+  # TODO(upstream-tests bot): run these once the gate can leave the proxy variables unset.
+  - uses: upstream-tests/ruby-test
+    with:
+      paths: test/lib/helper.rb test # helper.rb first: upstream Rakefile runs the suite with -Itest/lib -rhelper
+      ignore: |
+        TestNetHTTP#test_failure_message_includes_failed_domain_and_port
+        TestNetHTTP#test_proxy_address
+        TestNetHTTP#test_proxy_eh_ENV_none_set
+        TestNetHTTP#test_proxy_port
+        TestNetHTTPS#test_fail_if_verify_hostname_is_true
+        TestNetHTTPS#test_get_SNI_failure
+        TestNetHTTPS#test_skip_hostname_verification
+
+vars:
+  gem: net-http
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: net/http
+    - name: The packaged version loads, not the one that ships with Ruby
+      runs: |
+        ruby <<'EOF'
+        gem "${{vars.gem}}", "= ${{package.version}}"
+        require "net/http"
+        unless $LOADED_FEATURES.any? { |file| file.include?("/${{vars.gem}}-${{package.version}}/") }
+          raise "nothing was loaded from ${{vars.gem}} ${{package.version}}"
+        end
+        EOF
+    - name: GET from a local server
+      runs: |
+        cat <<'EOF' > /tmp/test.rb
+        gem 'net-http', '= ${{package.version}}'
+        require 'socket'
+        require 'net/http'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        request = nil
+        thread = Thread.new do
+          client = server.accept
+          request = client.gets.chomp
+          nil until [nil, "\r\n"].include?(client.gets)
+          body = '{"status":"ok"}'
+          client.write "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\n" \
+                       "Connection: close\r\n\r\n#{body}"
+          client.close
+        end
+
+        response = Net::HTTP.get_response(URI("http://127.0.0.1:#{server.addr[1]}/status?verbose=1"))
+        raise 'the server did not finish within 10 seconds' unless thread.join(10)
+        raise "request: #{request.inspect}" unless request == 'GET /status?verbose=1 HTTP/1.1'
+        raise "response: #{response.inspect}" unless response.is_a?(Net::HTTPOK)
+        raise "content type: #{response.content_type}" unless response.content_type == 'application/json'
+        raise "body: #{response.body.inspect}" unless response.body == '{"status":"ok"}'
+        EOF
+        ruby /tmp/test.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        gem 'net-http', '= ${{package.version}}'
+        require 'openssl'
+        require 'socket'
+        require 'net/http'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, **options|
+          uri = URI("#{url}#{path}")
+          Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 10, read_timeout: 10, **options) do |http|
+            http.get(uri.path).body
+          end
+        end
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |options|
+          error = nil
+          begin
+            get.call('/untrusted', **options)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{options}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: ruby/net-http
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

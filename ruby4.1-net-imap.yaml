@@ -1,0 +1,208 @@
+package:
+  name: ruby4.1-net-imap
+  version: "0.7.0"
+  epoch: 0
+  description: Ruby client api for Internet Message Access Protocol
+  copyright:
+    - license: Ruby
+    - license: BSD-2-Clause
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-date
+      - ruby${{vars.rubyMM}}-net-protocol
+  resources:
+    cpu: "2"
+    memory: 7Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-date # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-net-protocol # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-simplecov # upstream-tests: test/lib/helper.rb requires simplecov
+      - ruby${{vars.rubyMM}}-test-unit-ruby-core # upstream-tests: test/lib/helper.rb requires core_assertions (Test::Unit::CoreAssertions)
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 958c6d255d9edc41e16e85a0e27892cb6e68d8cd
+      repository: https://github.com/ruby/net-imap
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  # test/net/imap/test_stringprep_tables.rb reads rfcs/rfc3454-stringprep_tables.json, which
+  # upstream's `rake test` generates from rfcs/rfc3454.txt first (rakelib/saslprep.rake). Generate
+  # it the same way; it stays in the source tree, outside the package.
+  - name: Generate the RFC 3454 tables the tests read
+    runs: ruby -e 'require "./rakelib/string_prep_tables_generator"; StringPrepTablesGenerator.new.generate_json_data_file'
+
+  # test_open_timeout connects to the unroutable 10.255.255.1 and expects Net::OpenTimeout; the gate
+  # runs in an empty network namespace, so connect fails at once with ENETUNREACH.
+  # TODO(upstream-tests bot): run it where the address is routed (or upstream accepts ENETUNREACH).
+  - uses: upstream-tests/ruby-test
+    with:
+      paths: test/lib/helper.rb test # helper.rb first: upstream Rakefile runs the suite with -Itest/lib -rhelper
+      ignore: |
+        IMAPTest#test_open_timeout
+
+  # Ruby 4.1 ships net-imap in the directory of its own gems, so at the same version two packages would own the same
+  # files. RubyGems also searches the vendor directory, which `gem install --vendor` keeps for repackaged gems, and
+  # takes the highest version it finds in either. The move comes last, because the steps above look for the gem where
+  # ruby/install puts it.
+  - name: Move the gem to RubyGems' vendor directory
+    runs: |
+      gems=$(ruby -e 'print Gem.default_dir')
+      vendor=$(ruby -e 'print Gem.vendor_dir')
+      mkdir -p "${{targets.destdir}}$(dirname "$vendor")"
+      mv "${{targets.destdir}}$gems" "${{targets.destdir}}$vendor"
+      rmdir "${{targets.destdir}}$(dirname "$gems")"
+
+vars:
+  gem: net-imap
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: ruby/net-imap
+    strip-prefix: v
+    use-tag: true
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: net/imap
+    - name: RubyGems finds the packaged copy, and loads it when its directory comes first
+      runs: |
+        ruby <<'EOF'
+        copies = Gem::Specification.find_all_by_name("${{vars.gem}}", "= ${{package.version}}").map(&:base_dir)
+        raise "found in #{copies}, not in #{Gem.vendor_dir}" unless copies.include?(Gem.vendor_dir)
+        EOF
+
+        # Of two copies of one version, RubyGems takes the one in the first directory of its path. That is Ruby's own
+        # copy unless GEM_PATH says otherwise, so this step and the next ones set it.
+        GEM_PATH=$(ruby -e 'print Gem.vendor_dir') ruby <<'EOF'
+        require "net/imap"
+        loaded = $LOADED_FEATURES.grep(%r{/net/imap\.rb\z})
+        packaged = "#{Gem.vendor_dir}/gems/${{vars.gem}}-${{package.version}}/lib/net/imap.rb"
+        raise "loaded: #{loaded}, not #{packaged}" unless loaded == [packaged]
+        EOF
+    - name: Log in to a local server and list its mailboxes
+      runs: |
+        cat <<'EOF' > /tmp/test.rb
+        gem 'net-imap', '= ${{package.version}}'
+        require 'socket'
+        require 'net/imap'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        commands = []
+        thread = Thread.new do
+          client = server.accept
+          client.write "* OK [CAPABILITY IMAP4rev1] ready\r\n"
+          until commands.last == 'LOGOUT'
+            tag, command, = client.gets.split
+            commands << command
+            client.write %(* LIST (\\HasNoChildren) "/" INBOX\r\n) if command == 'LIST'
+            client.write "* BYE logging out\r\n" if command == 'LOGOUT'
+            client.write "#{tag} OK #{command} completed\r\n"
+          end
+          client.close
+        end
+
+        imap = Net::IMAP.new('127.0.0.1', port: server.addr[1], ssl: false)
+        imap.login('user', 'secret')
+        mailboxes = imap.list('', '*').map(&:name)
+        imap.logout
+        imap.disconnect
+        raise 'the server did not finish within 10 seconds' unless thread.join(10)
+
+        raise "mailboxes: #{mailboxes.inspect}" unless mailboxes == ['INBOX']
+        raise "commands: #{commands.inspect}" unless commands == %w[LOGIN LIST LOGOUT]
+        EOF
+        GEM_PATH=$(ruby -e 'print Gem.vendor_dir') timeout 30 ruby /tmp/test.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        gem 'net-imap', '= ${{package.version}}'
+        require 'net/imap'
+        require 'openssl'
+        require 'socket'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        logins = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            client.write "* OK [CAPABILITY IMAP4rev1] ready\r\n"
+            tag, command, user = client.gets.split
+            logins << [command, user]
+            client.write "#{tag} OK #{command} completed\r\n"
+            client.gets
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+
+        login = lambda do |user, ssl|
+          imap = Net::IMAP.new('127.0.0.1', port: server.addr[1], ssl: ssl, open_timeout: 10)
+          imap.login(user, 'secret')
+          raise 'the certificate was not verified' unless imap.tls_verified?
+          imap.disconnect
+        end
+        login.call('alice', { ca_file: 'ca.crt' })
+
+        [{ ca_file: 'other.crt' }, true].each do |ssl|
+          error = nil
+          begin
+            login.call('mallory', ssl)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "logins that reached the server: #{logins.inspect}" unless logins == [%w[LOGIN alice]]
+        EOF
+        GEM_PATH=$(ruby -e 'print Gem.vendor_dir') timeout 30 ruby tls.rb

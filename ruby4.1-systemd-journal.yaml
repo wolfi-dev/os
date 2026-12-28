@@ -1,0 +1,126 @@
+package:
+  name: ruby4.1-systemd-journal
+  version: "2.1.2"
+  epoch: 0
+  description: Provides the ability to navigate and read entries from the systemd journal in ruby, as well as write events to the journal.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - libsystemd # libsystemd.so.0 is dlopened
+      - ruby${{vars.rubyMM}}-ffi
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "1"
+    memory: 2Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - glibc-${{vars.glibc-version}}-dev
+      - libsystemd # upstream-tests: runtime dependency (ffi_lib), loaded by the tests
+      - ruby${{vars.rubyMM}}-ffi # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-simplecov # upstream-tests: spec/spec_helper.rb requires simplecov
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+vars:
+  gem: systemd-journal
+  glibc-version: "2.44"
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: e893c46912356903fee780ff3b76e5d684771d58
+      repository: https://github.com/ledbettj/systemd-journal
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  # The build guest runs no systemd: there is no /etc/machine-id, no journald socket and no
+  # message catalog database, so these 6 examples fail with Systemd::JournalError "No such
+  # file or directory".
+  # TODO(upstream-tests bot): run them in a test-stage VM with systemd-journald and a machine-id.
+  - uses: upstream-tests/ruby-test
+    with:
+      ignore: |
+        Systemd::Id128 machine_id should be a 128 bit hexadecimal string
+        Systemd::Id128 machine_id should match when called twice
+        Systemd::Journal with catalog messages catalog_for returns the correct catalog entry
+        Systemd::Journal with catalog messages current_catalog returns the correct catalog entry
+        Systemd::Journal message sends message with priority and custom field to journal
+        Systemd::Journal print prints to journal
+
+test:
+  environment:
+    contents:
+      packages:
+        - systemd-journal-remote
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: systemd/journal
+    # No journald runs here, so systemd-journal-remote writes the journal file.
+    - name: Read the entries of a journal file
+      runs: |
+        mkdir -p /tmp/journal
+        cat <<'EOF' | /usr/lib/systemd/systemd-journal-remote --output=/tmp/journal/test.journal -
+        __REALTIME_TIMESTAMP=1700000000000000
+        __MONOTONIC_TIMESTAMP=1000000
+        _BOOT_ID=0123456789abcdef0123456789abcdef
+        MESSAGE=first entry
+        PRIORITY=6
+
+        __REALTIME_TIMESTAMP=1700000001000000
+        __MONOTONIC_TIMESTAMP=2000000
+        _BOOT_ID=0123456789abcdef0123456789abcdef
+        MESSAGE=second entry
+        PRIORITY=3
+
+        EOF
+
+        ruby <<'EOF'
+        require 'systemd/journal'
+
+        Systemd::Journal.open(path: '/tmp/journal') do |journal|
+          messages = journal.map(&:message)
+          raise "messages: #{messages.inspect}" unless messages == ['first entry', 'second entry']
+
+          journal.filter(priority: 3)
+          entries = journal.to_a
+          raise "filtered: #{entries.map(&:message).inspect}" unless entries.map(&:message) == ['second entry']
+          raise "time: #{entries[0].realtime_timestamp}" unless entries[0].realtime_timestamp == Time.at(1_700_000_001)
+        end
+
+        begin
+          Systemd::Journal.open(path: '/tmp/no-such-directory') { |journal| journal }
+        rescue Systemd::JournalError => e
+          error = e
+        end
+        raise "a missing directory: #{error.inspect}" unless error&.code == Errno::ENOENT::Errno
+        EOF
+    - uses: test/tw/ldd-check
+
+update:
+  enabled: true
+  github:
+    identifier: ledbettj/systemd-journal
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

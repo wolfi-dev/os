@@ -1,0 +1,159 @@
+package:
+  name: ruby4.1-faraday-net_http
+  version: "3.5.0"
+  epoch: 0
+  description: Faraday adapter for Net::HTTP
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-net-http
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: b437637efce5cf63bb15244c03747626efae0e46
+      repository: https://github.com/lostisland/faraday-net_http
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: faraday-net_http
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby${{vars.rubyMM}}-faraday
+  pipeline:
+    # Users do not import this package directly, see the following for a deeper
+    # explanation: https://github.com/lostisland/faraday-net_http/issues/25
+    - uses: test/tw/gem-check
+      with:
+        require: faraday
+    - name: Requests to a local server and to a closed port
+      runs: |
+        ruby <<'EOF'
+        require 'faraday'
+        require 'socket'
+
+        server = TCPServer.new('127.0.0.1', 0)
+        Thread.new do
+          loop do
+            client = server.accept
+            path = client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            status = path == '/greeting' ? '200 OK' : '404 Not Found'
+            client.write "HTTP/1.1 #{status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            client.close
+          end
+        end
+
+        conn = Faraday.new(url: "http://127.0.0.1:#{server.addr[1]}", request: { timeout: 10 }) { |f| f.adapter :net_http }
+        response = conn.get('/greeting')
+        raise "a known path: #{response.status} #{response.body}" unless response.status == 200 && response.body == 'hello'
+        missing = conn.get('/missing')
+        raise "an unknown path: #{missing.status}" unless missing.status == 404
+        raise 'the adapter did not come from the package' unless $LOADED_FEATURES.any? do |file|
+          file.include?('/${{vars.gem}}-${{package.version}}/')
+        end
+
+        closed = TCPServer.new('127.0.0.1', 0)
+        port = closed.addr[1]
+        closed.close
+        begin
+          Faraday.new(url: "http://127.0.0.1:#{port}", request: { timeout: 10 }) { |f| f.adapter :net_http }.get('/')
+        rescue Faraday::ConnectionFailed => e
+          error = e
+        end
+        raise "a closed port: #{error.inspect}" unless error&.message&.include?('Connection refused')
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'faraday'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        paths = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            paths << client.gets.split[1]
+            nil until [nil, "\r\n"].include?(client.gets)
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+        url = "https://127.0.0.1:#{server.addr[1]}"
+
+        get = lambda do |path, **ssl|
+          Faraday.new(url: url, ssl: ssl, request: { timeout: 10 }) { |f| f.adapter :net_http }.get(path).body
+        end
+        body = get.call('/trusted', ca_file: 'ca.crt')
+        raise "body over TLS: #{body.inspect}" unless body == 'hello'
+
+        [{ ca_file: 'other.crt' }, {}].each do |ssl|
+          error = nil
+          begin
+            get.call('/untrusted', **ssl)
+          rescue Faraday::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?('certificate verify failed')
+        end
+        raise "requests that reached the server: #{paths.inspect}" unless paths == ['/trusted']
+        EOF
+        ruby tls.rb
+
+update:
+  enabled: true
+  github:
+    identifier: lostisland/faraday-net_http
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

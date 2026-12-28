@@ -1,0 +1,253 @@
+package:
+  name: ruby4.1-concurrent-ruby
+  version: "1.3.8"
+  epoch: 0
+  description: Modern concurrency tools including agents, futures, promises, thread pools, actors, supervisors, and more. Inspired by Erlang, Clojure, Go, JavaScript, actors, and classic concurrency patterns.
+  copyright:
+    - license: MIT
+  dependencies:
+    runtime:
+      - ruby-${{vars.rubyMM}}
+  resources:
+    cpu: "2"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - jruby-${{vars.jruby-version}}
+      - openjdk-${{vars.java-version}}-default-jdk
+      - ruby${{vars.rubyMM}}-rake-compiler
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+  environment:
+    JRUBY_HOME: /usr/share/jruby/
+
+vars:
+  gem: concurrent-ruby
+  glibc-version: "2.44"
+  java-version: "11"
+  jruby-version: "9.4"
+
+pipeline:
+  # This package makes use of `git ls-files` in it's gemspec so the git repo
+  # must be checked out in order for the gem to build with all files.
+  - uses: git-checkout
+    with:
+      expected-commit: 0b88d5ff75f69b3740c8f0868e76f833cb2fd45d
+      repository: https://github.com/ruby-concurrency/concurrent-ruby.git
+      tag: v${{package.version}}
+
+  # rake_compiler_dock only serves the Windows builds.
+  - uses: sed
+    with:
+      path: Rakefile
+      pattern: ^require 'rake_compiler_dock'$
+      replacement: "# require 'rake_compiler_dock'"
+
+  # Upstream's suite is left out, because it depends on the speed of the machine. Examples in
+  # spec/concurrent/future_spec.rb and timer_task_spec.rb sleep for a fraction of a second and then expect that another
+  # thread is done: one gives a timer 50 ms to run for the first time. The tests below wait for a result instead.
+  - name: Build the three gems
+    runs: |
+      rake compile
+      rake package
+
+  - uses: ruby/install
+    with:
+      dir: ./pkg
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+subpackages:
+  - name: ${{package.name}}-ext
+    description: Concurrent ruby C extensions
+    dependencies:
+      runtime:
+        - ruby${{vars.rubyMM}}-concurrent-ruby
+    pipeline:
+      - uses: ruby/install
+        with:
+          dir: ./pkg
+          gem: ${{vars.gem}}-ext
+          version: ${{package.version}}
+      - uses: ruby/clean
+    test:
+      pipeline:
+        - uses: test/tw/ldd-check
+
+  - name: ${{package.name}}-edge
+    description: Concurrent ruby edge functionality
+    dependencies:
+      runtime:
+        - ruby${{vars.rubyMM}}-concurrent-ruby
+    pipeline:
+      # This is ugly but concurrent-ruby publishes an edge gem at a different
+      # version than the main gem and melange does not support setting cross
+      # pipeline variables
+      - runs: |
+          EDGE_VERSION=$(ruby -e "require './lib/concurrent-ruby-edge/concurrent/edge/version'; puts Concurrent::EDGE_VERSION")
+          TARGET_DIR_BIN="${{targets.contextdir}}/usr/bin"
+          TARGET_DIR_INSTALL="${{targets.contextdir}}$(ruby -e 'puts Gem.default_dir')/"
+
+          mkdir -p "${TARGET_DIR_BIN}"
+          mkdir -p "${TARGET_DIR_INSTALL}"
+
+          GEM="./pkg/${{vars.gem}}-edge-${EDGE_VERSION}.gem"
+          gem install ${GEM} \
+            --install-dir ${TARGET_DIR_INSTALL}  \
+            --bindir ${TARGET_DIR_BIN} \
+            --version ${EDGE_VERSION} \
+            --ignore-dependencies \
+            --no-document \
+            --verbose \
+            --local
+      - uses: ruby/clean
+    test:
+      pipeline:
+        - uses: test/tw/gem-check
+          with:
+            require: concurrent-edge
+        - name: Actors, channels, a throttle and a cancellation
+          runs: |
+            ruby <<'EOF'
+            require 'concurrent-edge'
+            require 'timeout'
+
+            Timeout.timeout(60) do
+              # An actor handles its messages one by one, so its state needs no lock.
+              total = Concurrent::Actor::Utils::AdHoc.spawn!(:total) do
+                sum = 0
+                ->(number) { sum += Integer(number) }
+              end
+              Array.new(4) { Thread.new { 1.upto(100) { |number| total.tell(number) } } }.each(&:join)
+              sum = total.ask!(0)
+              raise "total: #{sum}" unless sum == 20_200
+
+              channel = Concurrent::Channel.new(capacity: 2)
+              Concurrent::Channel.go do
+                1.upto(5) { |number| channel.put(number) }
+                channel.close
+              end
+              numbers = []
+              channel.each { |number| numbers << number }
+              raise "from the channel: #{numbers}" unless numbers == [1, 2, 3, 4, 5]
+
+              throttle = Concurrent::Throttle.new(2)
+              raise 'two places were not free' unless throttle.try_acquire && throttle.try_acquire
+              raise 'a third one got in' if throttle.try_acquire
+              steps = []
+              waiting = Thread.new { throttle.acquire { steps << :got_in } }
+              Thread.pass until waiting.stop?
+              steps << :released
+              throttle.release
+              waiting.join
+              raise "steps of the throttle: #{steps}" unless steps == %i[released got_in]
+
+              cancellation, origin = Concurrent::Cancellation.new
+              cancellation.check!
+              worker = Concurrent::Promises.future { Thread.pass until cancellation.canceled?; :stopped }
+              origin.resolve
+              raise 'the worker did not stop' unless worker.value! == :stopped
+              begin
+                cancellation.check!
+              rescue Concurrent::CancelledOperationError => e
+                cancelled = e
+              end
+              raise 'check! did not say that it is cancelled' unless cancelled
+            end
+            EOF
+
+test:
+  environment:
+    contents:
+      packages:
+        # Install the subpackages for testing
+        - ruby${{vars.rubyMM}}-concurrent-ruby-ext
+        - ruby${{vars.rubyMM}}-concurrent-ruby-edge
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: concurrent-ruby
+    - name: Promises, thread pools and the C extensions
+      runs: |
+        ruby <<'EOF'
+        require 'concurrent'
+
+        raise "the C extensions are not loaded" unless Concurrent.c_extensions_loaded?
+
+        answer = Concurrent::Promises.future(2) { |x| x * 21 }.then { |x| x.to_s }.value!(30)
+        raise "future: #{answer.inspect}" unless answer == '42'
+
+        counter = Concurrent::AtomicFixnum.new
+        pool = Concurrent::FixedThreadPool.new(4)
+        1000.times { pool.post { counter.increment } }
+        pool.shutdown
+        raise "the pool did not finish" unless pool.wait_for_termination(30)
+        raise "counter: #{counter.value}" unless counter.value == 1000
+        begin
+          pool.post { counter.increment }
+        rescue Concurrent::RejectedExecutionError => e
+          rejected = e
+        end
+        raise "a pool that was shut down took more work" unless rejected
+        EOF
+    - name: Failures, races and repeated work
+      runs: |
+        ruby <<'EOF'
+        require 'concurrent'
+        require 'timeout'
+
+        broken = Concurrent::Promises.future { raise ArgumentError, 'broken' }
+        reason = broken.reason(30)
+        raise "reason: #{reason.inspect}" unless reason.is_a?(ArgumentError) && reason.message == 'broken'
+        rescued = broken.rescue { |error| "rescued: #{error.message}" }.value!(30)
+        raise "rescue: #{rescued.inspect}" unless rescued == 'rescued: broken'
+        zipped = Concurrent::Promises.zip(*Array.new(3) { |i| Concurrent::Promises.future { i } }).value!(30)
+        raise "zip: #{zipped.inspect}" unless zipped == [0, 1, 2]
+
+        # Eight threads ask for one key. The one that makes the value does so only once the other seven wait for it.
+        map = Concurrent::Map.new
+        asked = Concurrent::AtomicFixnum.new
+        made = Concurrent::AtomicFixnum.new
+        threads = []
+        8.times do
+          threads << Thread.new do
+            asked.increment
+            map.compute_if_absent(:key) do
+              Thread.pass until asked.value == 8 && threads.count(&:stop?) == 7
+              made.increment
+            end
+          end
+        end
+        values = Timeout.timeout(30) { threads.map(&:value) }
+        raise "made #{made.value} times: #{values}" unless made.value == 1 && values.uniq == [1]
+
+        # The first run comes at once, the others an interval after the one before.
+        runs = Concurrent::CountDownLatch.new(3)
+        timer = Concurrent::TimerTask.execute(execution_interval: 0.05, run_now: true) { runs.count_down }
+        raise "runs missing after 30 seconds: #{runs.count}" unless runs.wait(30)
+        raise "the timer does not run" unless timer.running?
+        timer.shutdown
+        raise "the timer did not stop" unless timer.wait_for_termination(30)
+        raise "the timer still runs" if timer.running?
+        EOF
+
+update:
+  enabled: true
+  github:
+    identifier: ruby-concurrency/concurrent-ruby
+    strip-prefix: v
+    tag-filter-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

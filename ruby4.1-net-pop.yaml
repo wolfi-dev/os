@@ -1,0 +1,187 @@
+package:
+  name: ruby4.1-net-pop
+  version: "0.1.2"
+  epoch: 0
+  description: Ruby client library for POP3
+  copyright:
+    - license: Ruby
+    - license: BSD-2-Clause
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-net-protocol
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-net-protocol # upstream-tests: runtime dependency, loaded by the tests
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 0ed5794e8eaa8f4a4f1f402936ee56ca8ef89e0d
+      repository: https://github.com/ruby/net-pop
+      tag: v${{package.version}}
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+
+  - uses: ruby/clean
+
+  # The suite talks POP3 and APOP to a server it starts on localhost.
+  - uses: upstream-tests/ruby-test
+    with:
+      preload: test/lib/helper.rb # upstream Rakefile runs the suite with -Itest/lib -rhelper
+
+vars:
+  gem: net-pop
+  glibc-version: "2.44"
+
+update:
+  enabled: true
+  github:
+    identifier: ruby/net-pop
+    strip-prefix: v
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: net/pop
+    - name: Fetch a message from a local server, which refuses a wrong password
+      runs: |
+        cat <<'EOF' > pop3.rb
+        gem "${{vars.gem}}", "= ${{package.version}}"
+        require "net/pop"
+        require "socket"
+
+        # A line that begins with a dot is sent with a second dot, which the client removes.
+        message = "Subject: hello\r\n\r\nmessage body\r\n.hidden\r\n"
+        replies = {
+          "USER alice" => "+OK\r\n",
+          "PASS secret" => "+OK\r\n",
+          "STAT" => "+OK 1 #{message.bytesize}\r\n",
+          "LIST" => "+OK\r\n1 #{message.bytesize}\r\n.\r\n",
+          "RETR 1" => "+OK\r\n#{message.sub("\n.hidden", "\n..hidden")}.\r\n",
+          "QUIT" => "+OK bye\r\n"
+        }
+        server = TCPServer.new("127.0.0.1", 0)
+        commands = []
+        thread = Thread.new do
+          2.times do
+            client = server.accept
+            client.write "+OK ready\r\n"
+            while (command = client.gets&.chomp)
+              commands << command
+              client.write replies.fetch(command, "-ERR refused\r\n")
+            end
+            client.close
+          end
+        end
+
+        fetch = lambda do |password|
+          pop = Net::POP3.new("127.0.0.1", server.addr[1])
+          pop.open_timeout = 10
+          pop.read_timeout = 10
+          pop.start("alice", password) { pop.mails.map { |mail| [mail.length, mail.pop] } }
+        end
+        mails = fetch.call("secret")
+        raise "mails: #{mails.inspect}" unless mails == [[message.bytesize, message]]
+
+        refused = nil
+        begin
+          fetch.call("wrong")
+        rescue Net::POPAuthenticationError => e
+          refused = e
+        end
+        raise "a wrong password was accepted" unless refused
+
+        raise "the server did not finish within 10 seconds" unless thread.join(10)
+        expected = ["USER alice", "PASS secret", "STAT", "LIST", "RETR 1", "QUIT", "USER alice", "PASS wrong"]
+        raise "commands: #{commands.inspect}" unless commands == expected
+        EOF
+        ruby pop3.rb
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        gem "${{vars.gem}}", "= ${{package.version}}"
+        require "net/pop"
+        require "openssl"
+        require "socket"
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read("server.crt"))
+        context.key = OpenSSL::PKey.read(File.read("server.key"))
+        server = TCPServer.new("127.0.0.1", 0)
+        commands = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            client.write "+OK ready\r\n"
+            while (command = client.gets&.chomp)
+              commands << command
+              client.write "+OK\r\n"
+            end
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+
+        login = lambda do |user, ssl|
+          pop = Net::POP3.new("127.0.0.1", server.addr[1])
+          pop.enable_ssl(ssl)
+          pop.open_timeout = 10
+          pop.read_timeout = 10
+          pop.auth_only(user, "secret")
+        end
+        login.call("alice", { ca_file: "ca.crt" })
+
+        # {} means the system's CA certificates, which the package brings as a dependency.
+        system_cas = OpenSSL::X509::DEFAULT_CERT_FILE
+        raise "no CA certificates in #{system_cas}" unless File.size?(system_cas)
+        [{ ca_file: "other.crt" }, {}].each do |ssl|
+          error = nil
+          begin
+            login.call("mallory", ssl)
+          rescue OpenSSL::SSL::SSLError => e
+            error = e
+          end
+          raise "an unknown CA was accepted with #{ssl}" unless error&.message.to_s.include?("certificate verify failed")
+        end
+        raise "commands that reached the server: #{commands.inspect}" unless commands == ["USER alice", "PASS secret", "QUIT"]
+        EOF
+        timeout 60 ruby tls.rb

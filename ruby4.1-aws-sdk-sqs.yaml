@@ -1,0 +1,147 @@
+#nolint:valid-pipeline-git-checkout-tag,update-disabled-reason
+package:
+  name: ruby4.1-aws-sdk-sqs
+  version: 1.87.0
+  epoch: 0
+  description: Official AWS Ruby gem for Amazon Simple Queue Service (Amazon SQS). This gem is part of the AWS SDK for Ruby.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-aws-sdk-core
+      - ruby${{vars.rubyMM}}-aws-sigv4
+  resources:
+    cpu: "1"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-aws-sdk-core # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-aws-sigv4 # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-jmespath # upstream-tests: aws-sdk-core loads it; named so that it is built first
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-webmock # upstream-tests: test requirement
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 86cccb96ed7a0ee71cd33847151b4219d30b1571
+      repository: https://github.com/aws/aws-sdk-ruby
+      branch: version-3
+      depth: -1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+    with:
+      dir: gems/${{vars.gem}}
+
+vars:
+  gem: aws-sdk-sqs
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: aws-sdk-sqs
+    - name: Send and receive messages on a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'aws-sdk-sqs'
+        require 'digest'
+        require 'json'
+        require 'socket'
+
+        # Has one queue; a message that says "damaged" arrives there with another text.
+        server = TCPServer.new('127.0.0.1', 0)
+        endpoint = "http://127.0.0.1:#{server.addr[1]}"
+        queue = "#{endpoint}/123456789012/jobs"
+        messages = []
+        Thread.new do
+          loop do
+            client = server.accept
+            request = client.gets.chomp
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            input = JSON.parse(client.read(headers['content-length'].to_i))
+            status = '200 OK'
+            answer =
+              if input['QueueUrl'] != queue || request != 'POST /123456789012/jobs HTTP/1.1'
+                status = '400 Bad Request'
+                { __type: 'com.amazonaws.sqs#QueueDoesNotExist', message: 'no such queue' }
+              elsif headers['x-amz-target'] == 'AmazonSQS.SendMessage'
+                messages << input['MessageBody'].sub('damaged', 'changed')
+                { MessageId: "id-#{messages.size}", MD5OfMessageBody: Digest::MD5.hexdigest(messages.last) }
+              elsif headers['x-amz-target'] == 'AmazonSQS.ReceiveMessage' && messages.any?
+                { Messages: [{ MessageId: 'id', Body: messages.shift }] }
+              else
+                {}
+              end
+            text = JSON.generate(answer)
+            client.write "HTTP/1.1 #{status}\r\nContent-Type: application/x-amz-json-1.0\r\n" \
+                         "Content-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n#{text}"
+            client.close
+          end
+        end
+
+        sqs = Aws::SQS::Client.new(
+          endpoint: endpoint, region: 'eu-west-1', credentials: Aws::Credentials.new('AKID', 'secret'),
+          retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10
+        )
+        id = sqs.send_message(queue_url: queue, message_body: 'Hello, SQS!').message_id
+        raise "message id: #{id.inspect}" unless id == 'id-1'
+        raise "messages: #{messages}" unless messages == ['Hello, SQS!']
+        bodies = sqs.receive_message(queue_url: queue).messages.map(&:body)
+        raise "received: #{bodies}" unless bodies == ['Hello, SQS!']
+        bodies = sqs.receive_message(queue_url: queue).messages.to_a
+        raise "received from an empty queue: #{bodies}" unless bodies.empty?
+
+        refused = lambda do |expected, &block|
+          begin
+            block.call
+          rescue expected => e
+            error = e
+          end
+          raise "no #{expected}" unless error
+        end
+        refused.call(Aws::Errors::ChecksumError) { sqs.send_message(queue_url: queue, message_body: 'damaged') }
+        refused.call(Aws::SQS::Errors::QueueDoesNotExist) { sqs.send_message(queue_url: "#{queue}-old", message_body: 'x') }
+        EOF
+
+update:
+  enabled: false
+  manual: true # the library we fetch uses a different version then the package version
+  github:
+    identifier: aws/aws-sdk-ruby
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

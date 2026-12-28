@@ -1,0 +1,147 @@
+#nolint:valid-pipeline-git-checkout-tag,update-disabled-reason
+package:
+  name: ruby4.1-aws-sdk-s3
+  version: 1.217.0
+  epoch: 0
+  description: Official AWS Ruby gem for Amazon Simple Storage Service (Amazon S3). This gem is part of the AWS SDK for Ruby.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-aws-sdk-core
+      - ruby${{vars.rubyMM}}-aws-sdk-kms
+      - ruby${{vars.rubyMM}}-aws-sigv4
+  resources:
+    cpu: "1"
+    memory: 6Gi
+  test-resources:
+    cpu: "1"
+    memory: 1Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 58ebb634808247c9c30fb8f1cb7bed47fd52ca3f
+      repository: https://github.com/aws/aws-sdk-ruby
+      branch: version-3
+      depth: -1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: aws-sdk-s3
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: aws-sdk-s3
+    - name: Put and get objects on a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'aws-sdk-s3'
+        require 'digest'
+        require 'socket'
+
+        # Keeps the objects in memory; one of them comes back damaged.
+        server = TCPServer.new('127.0.0.1', 0)
+        objects = {}
+        Thread.new do
+          loop do
+            client = server.accept
+            verb, path = client.gets.split
+            path = path.sub(/\?.*/, '')
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            client.write "HTTP/1.1 100 Continue\r\n\r\n" if headers['expect'] == '100-continue'
+            body = client.read(headers['content-length'].to_i)
+            status, extra, text =
+              if !headers['authorization'].to_s.start_with?('AWS4-HMAC-SHA256 Credential=AKID/')
+                ['403 Forbidden', {}, '<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>']
+              elsif verb == 'PUT'
+                objects[path] = [headers.slice('content-type', 'x-amz-checksum-crc32', 'x-amz-meta-owner'), body]
+                ['200 OK', { 'etag' => "\"#{Digest::MD5.hexdigest(body)}\"" }, '']
+              elsif verb == 'GET' && objects.key?(path)
+                ['200 OK', *objects[path]]
+              else
+                ['404 Not Found', {}, '<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>']
+              end
+            text = text.tr('a', 'b') if path.end_with?('damaged')
+            client.write "HTTP/1.1 #{status}\r\n", *extra.map { |name, value| "#{name}: #{value}\r\n" },
+                         "Content-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n", text
+            client.close
+          end
+        end
+
+        connect = lambda do |id|
+          Aws::S3::Client.new(
+            endpoint: "http://127.0.0.1:#{server.addr[1]}", region: 'eu-west-1', credentials: Aws::Credentials.new(id, 'secret'),
+            force_path_style: true, retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10
+          )
+        end
+        refused = lambda do |expected, &block|
+          begin
+            block.call
+          rescue expected => e
+            error = e
+          end
+          raise "no #{expected}" unless error
+        end
+
+        refused.call(Aws::S3::Errors::AccessDenied) { connect.call('nobody').put_object(bucket: 'docs', key: 'a', body: 'data') }
+        raise "stored without access: #{objects}" unless objects.empty?
+
+        s3 = connect.call('AKID')
+        etag = s3.put_object(bucket: 'docs', key: 'notes/a b.txt', body: 'data', content_type: 'text/plain', metadata: { owner: 'ruby' }).etag
+        raise "etag: #{etag}" unless etag == "\"#{Digest::MD5.hexdigest('data')}\""
+        raise "objects: #{objects}" unless objects.keys == ['/docs/notes/a%20b.txt'] && objects.values[0][1] == 'data'
+
+        object = s3.get_object(bucket: 'docs', key: 'notes/a b.txt')
+        found = [object.body.read, object.content_type, object.metadata, object.checksum_validated]
+        raise "object: #{found}" unless found == ['data', 'text/plain', { 'owner' => 'ruby' }, 'CRC32']
+
+        s3.put_object(bucket: 'docs', key: 'damaged', body: 'data')
+        refused.call(Aws::Errors::ChecksumError) { s3.get_object(bucket: 'docs', key: 'damaged') }
+        refused.call(Aws::S3::Errors::NoSuchKey) { s3.get_object(bucket: 'docs', key: 'missing') }
+        EOF
+
+update:
+  enabled: false
+  manual: true # the library we fetch uses a different version then the package version
+  github:
+    identifier: aws/aws-sdk-ruby
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

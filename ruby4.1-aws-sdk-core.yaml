@@ -1,0 +1,221 @@
+#nolint:valid-pipeline-git-checkout-tag,update-disabled-reason
+package:
+  name: ruby4.1-aws-sdk-core
+  version: 3.260.0
+  epoch: 0
+  description: Provides API clients for AWS. This gem is part of the official AWS SDK for Ruby.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - ruby${{vars.rubyMM}}-aws-eventstream
+      - ruby${{vars.rubyMM}}-aws-partitions
+      - ruby${{vars.rubyMM}}-aws-sigv4
+      - ruby${{vars.rubyMM}}-jmespath
+      - ruby${{vars.rubyMM}}-rexml
+  resources:
+    cpu: "1"
+    memory: 5Gi
+  test-resources:
+    cpu: "1"
+    memory: 3Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: b42a6160a5ae3e8b79b874289f9f63beaf1bb5ea
+      repository: https://github.com/aws/aws-sdk-ruby
+      branch: version-3
+      depth: -1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/clean
+
+vars:
+  gem: aws-sdk-core
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - openssl
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: aws-sdk-core
+    - name: Sign a request to STS and read the answers of a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'aws-sdk-core'
+        require 'socket'
+
+        # Answers GetCallerIdentity when the request is signed with the key "secret".
+        server = TCPServer.new('127.0.0.1', 0)
+        endpoint = "http://127.0.0.1:#{server.addr[1]}"
+        region = 'eu-west-1'
+        signer = Aws::Sigv4::Signer.new(service: 'sts', region: region, access_key_id: 'AKID', secret_access_key: 'secret')
+        requests = []
+        Thread.new do
+          loop do
+            client = server.accept
+            request = client.gets.chomp
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            body = client.read(headers['content-length'].to_i)
+            requests << [request, body]
+            verb, target = request.split
+            signed = headers.slice(*headers['authorization'].to_s[/SignedHeaders=([^,]+)/, 1].to_s.split(';'))
+            expected = signer.sign_request(http_method: verb, url: "#{endpoint}#{target}", headers: signed, body: body)
+            status, text =
+              if headers['authorization'] == expected.headers['authorization']
+                ['200 OK', '<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account>' \
+                           '<UserId>AIDA</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>']
+              else
+                ['403 Forbidden', '<ErrorResponse><Error><Code>SignatureDoesNotMatch</Code>' \
+                                  '<Message>wrong signature</Message></Error></ErrorResponse>']
+              end
+            client.write "HTTP/1.1 #{status}\r\nContent-Type: text/xml\r\nContent-Length: #{text.bytesize}\r\n" \
+                         "Connection: close\r\n\r\n#{text}"
+            client.close
+          end
+        end
+
+        Aws.config.update(region: region, retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10)
+        identity = lambda do |secret|
+          Aws::STS::Client.new(endpoint: endpoint, credentials: Aws::Credentials.new('AKID', secret)).get_caller_identity
+        end
+
+        begin
+          identity.call('wrong')
+        rescue Aws::STS::Errors::SignatureDoesNotMatch => e
+          refused = [e.context.http_response.status_code, e.message]
+        end
+        raise "with a wrong key: #{refused.inspect}" unless refused == [403, 'wrong signature']
+
+        found = identity.call('secret').to_h
+        raise "identity: #{found}" unless found == { account: '123456789012', user_id: 'AIDA' }
+        raise "requests: #{requests}" unless requests == [['POST / HTTP/1.1', 'Action=GetCallerIdentity&Version=2011-06-15']] * 2
+        EOF
+    - name: Trust only a server whose certificate the CA signed
+      runs: |
+        # ca signs the certificate of the server, other signs nothing.
+        for ca in ca other; do
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout $ca.key -out $ca.crt -days 1 -subj "/CN=$ca"
+        done
+        openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+        echo "subjectAltName=DNS:localhost,IP:127.0.0.1" > ext.cnf
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile ext.cnf
+        cat <<'EOF' > tls.rb
+        require 'openssl'
+        require 'socket'
+        require 'aws-sdk-core'
+
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read('server.crt'))
+        context.key = OpenSSL::PKey.read(File.read('server.key'))
+        server = TCPServer.new('127.0.0.1', 0)
+        agents = []
+        Thread.new do
+          loop do
+            client = OpenSSL::SSL::SSLSocket.new(server.accept, context)
+            client.sync_close = true
+            client.accept
+            headers = {}
+            client.gets
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            client.read(headers['content-length'].to_i)
+            agents << headers['user-agent'].split.last
+            text = '<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account>' \
+                   '</GetCallerIdentityResult></GetCallerIdentityResponse>'
+            client.write "HTTP/1.1 200 OK\r\nContent-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n#{text}"
+          rescue OpenSSL::SSL::SSLError, SystemCallError => e
+            # A client that does not trust the certificate ends the handshake.
+            warn "server: #{e.message}"
+          ensure
+            client&.close
+          end
+        end
+
+        account = lambda do |suffix, **options|
+          Aws::STS::Client.new(
+            endpoint: "https://127.0.0.1:#{server.addr[1]}", region: 'eu-west-1', credentials: Aws::Credentials.new('AKID', 'secret'),
+            retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10, user_agent_suffix: suffix, **options
+          ).get_caller_identity.account
+        end
+        refuse = lambda do |suffix, **options|
+          error = nil
+          begin
+            account.call(suffix, **options)
+          rescue Seahorse::Client::NetworkingError => e
+            error = e
+          end
+          raise "#{suffix}: an unknown CA was accepted" unless error&.message.to_s.include?('certificate verify failed')
+        end
+
+        # "trusted": SSL_CERT_FILE, the file that OpenSSL reads for the system's certificates, is the CA.
+        if ARGV == ['trusted']
+          found = account.call('system')
+          raise "with the system's certificates: #{found.inspect}" unless found == '123456789012'
+          refuse.call('other', ssl_ca_bundle: 'other.crt')
+          Aws.use_bundled_cert!
+          refuse.call('bundled')
+          raise "requests that reached the server: #{agents}" unless agents == ['system']
+        else
+          refuse.call('system')
+          found = account.call('ca', ssl_ca_bundle: 'ca.crt')
+          raise "with ssl_ca_bundle: #{found.inspect}" unless found == '123456789012'
+          raise "requests that reached the server: #{agents}" unless agents == ['ca']
+        end
+        EOF
+        ruby tls.rb
+        SSL_CERT_FILE=$PWD/ca.crt ruby tls.rb trusted
+    - uses: test/excluded-certificates
+      with:
+        files: /usr/lib/ruby/gems/*/gems/aws-sdk-core-${{package.version}}/ca-bundle.crt
+        excluded-spki-hashes: bd153ed7b0434f6886b17bce8bbe84ed340c7132d702a8f4fa318f756ecbd6f3|8d417db2dd8bf5e3084d1e3f196d583849d81bdd4c00c70b9d39369e96b8c782|b7408b4d2be0238ba37004dd34e276c6019bd2f24c9db7d4980f5f6c359a4bcc|eabc185c4e82d942b1a5978ba3c0181487d6b3b9974e5c49f72f6d0bd9637150
+        excluded-names: |
+          AAA Certificate Services
+          emSign ECC Root CA - G3
+          emSign Root CA - C1
+          emSign ECC Root CA - C3
+
+update:
+  enabled: false
+  manual: true # the library we fetch uses a different version then the package version
+  github:
+    identifier: aws/aws-sdk-ruby
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

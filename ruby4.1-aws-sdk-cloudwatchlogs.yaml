@@ -1,0 +1,143 @@
+#nolint:valid-pipeline-git-checkout-tag,update-disabled-reason
+package:
+  name: ruby4.1-aws-sdk-cloudwatchlogs
+  version: 1.98.0
+  epoch: 0
+  description: Official AWS Ruby gem for Amazon CloudWatch Logs. This gem is part of the AWS SDK for Ruby.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-aws-sdk-core
+      - ruby${{vars.rubyMM}}-aws-sigv4
+  resources:
+    cpu: "1"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-aws-sdk-core # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-aws-sigv4 # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-jmespath # upstream-tests: aws-sdk-core loads it; named so that it is built first
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-webmock # upstream-tests: test requirement
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 86cccb96ed7a0ee71cd33847151b4219d30b1571
+      repository: https://github.com/aws/aws-sdk-ruby
+      branch: version-3
+      depth: -1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+    with:
+      dir: gems/${{vars.gem}}
+
+vars:
+  gem: aws-sdk-cloudwatchlogs
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: aws-sdk-cloudwatchlogs
+    - name: List log groups, put and get log events on a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'aws-sdk-cloudwatchlogs'
+        require 'json'
+        require 'socket'
+
+        # Lists two log groups on two pages and keeps the events of one of them.
+        server = TCPServer.new('127.0.0.1', 0)
+        events = []
+        Thread.new do
+          loop do
+            client = server.accept
+            request = client.gets.chomp
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            input = JSON.parse(client.read(headers['content-length'].to_i))
+            status = '200 OK'
+            answer =
+              case [request, headers['x-amz-target'], input['nextToken'], input['logGroupName']]
+              in ['POST / HTTP/1.1', 'Logs_20140328.DescribeLogGroups', nil, nil]
+                { logGroups: [{ logGroupName: 'web', retentionInDays: 7 }], nextToken: 'page 2' }
+              in ['POST / HTTP/1.1', 'Logs_20140328.DescribeLogGroups', 'page 2', nil]
+                { logGroups: [{ logGroupName: 'db', retentionInDays: 30 }] }
+              in ['POST / HTTP/1.1', 'Logs_20140328.PutLogEvents', nil, 'web']
+                events.concat(input['logEvents'])
+                {}
+              in ['POST / HTTP/1.1', 'Logs_20140328.GetLogEvents', nil, 'web']
+                { events: events }
+              else
+                status = '400 Bad Request'
+                { __type: 'ResourceNotFoundException', message: 'no such log group' }
+              end
+            text = JSON.generate(answer)
+            client.write "HTTP/1.1 #{status}\r\nContent-Type: application/x-amz-json-1.1\r\n" \
+                         "Content-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n#{text}"
+            client.close
+          end
+        end
+
+        logs = Aws::CloudWatchLogs::Client.new(
+          endpoint: "http://127.0.0.1:#{server.addr[1]}", region: 'eu-west-1', credentials: Aws::Credentials.new('AKID', 'secret'),
+          retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10
+        )
+        groups = logs.describe_log_groups.flat_map { |page| page.log_groups.map { |group| [group.log_group_name, group.retention_in_days] } }
+        raise "log groups: #{groups}" unless groups == [['web', 7], ['db', 30]]
+
+        stream = { log_group_name: 'web', log_stream_name: 'one' }
+        logs.put_log_events(**stream, log_events: [{ timestamp: 1_700_000_000_000, message: 'started' }])
+        found = logs.get_log_events(**stream).events.map { |event| [event.timestamp, event.message] }
+        raise "events: #{found}" unless found == [[1_700_000_000_000, 'started']]
+
+        begin
+          logs.get_log_events(**stream, log_group_name: 'missing')
+        rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException => e
+          refused = e.message
+        end
+        raise "a log group that is not there: #{refused.inspect}" unless refused == 'no such log group'
+        EOF
+
+update:
+  enabled: false
+  manual: true # the library we fetch uses a different version then the package version
+  github:
+    identifier: aws/aws-sdk-ruby
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

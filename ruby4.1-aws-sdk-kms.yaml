@@ -1,0 +1,138 @@
+#nolint:valid-pipeline-git-checkout-tag,update-disabled-reason
+package:
+  name: ruby4.1-aws-sdk-kms
+  version: 1.95.0
+  epoch: 0
+  description: Official AWS Ruby gem for AWS Key Management Service (KMS). This gem is part of the AWS SDK for Ruby.
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ruby${{vars.rubyMM}}-aws-sdk-core
+      - ruby${{vars.rubyMM}}-aws-sigv4
+  resources:
+    cpu: "1"
+    memory: 6Gi
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - git
+      - glibc-${{vars.glibc-version}}-dev
+      - ruby${{vars.rubyMM}}-aws-sdk-core # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-aws-sigv4 # upstream-tests: runtime dependency, loaded by the tests
+      - ruby${{vars.rubyMM}}-jmespath # upstream-tests: aws-sdk-core loads it; named so that it is built first
+      - ruby${{vars.rubyMM}}-rspec # upstream-tests: runs the specs
+      - ruby${{vars.rubyMM}}-webmock # upstream-tests: test requirement
+      - ruby-${{vars.rubyMM}}
+      - ruby-${{vars.rubyMM}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: 86cccb96ed7a0ee71cd33847151b4219d30b1571
+      repository: https://github.com/aws/aws-sdk-ruby
+      branch: version-3
+      depth: -1
+
+  - uses: ruby/build
+    with:
+      gem: ${{vars.gem}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/install
+    with:
+      gem: ${{vars.gem}}
+      version: ${{package.version}}
+      dir: gems/${{vars.gem}}
+
+  - uses: ruby/clean
+
+  - uses: upstream-tests/ruby-test
+    with:
+      dir: gems/${{vars.gem}}
+
+vars:
+  gem: aws-sdk-kms
+  glibc-version: "2.44"
+
+test:
+  environment:
+    contents:
+      packages:
+        - ruby-${{vars.rubyMM}}
+  pipeline:
+    - uses: test/tw/gem-check
+      with:
+        require: aws-sdk-kms
+    - name: Encrypt and decrypt with a server on 127.0.0.1
+      runs: |
+        ruby <<'EOF'
+        require 'aws-sdk-kms'
+        require 'json'
+        require 'socket'
+
+        # "Encrypts" by turning the text around; the binary data travels as Base64.
+        server = TCPServer.new('127.0.0.1', 0)
+        requests = []
+        Thread.new do
+          loop do
+            client = server.accept
+            request = client.gets.chomp
+            headers = {}
+            until [nil, "\r\n"].include?(line = client.gets)
+              name, value = line.chomp.split(': ', 2)
+              headers[name.downcase] = value
+            end
+            input = JSON.parse(client.read(headers['content-length'].to_i))
+            requests << [request, headers['x-amz-target']]
+            status = '200 OK'
+            answer =
+              if headers['x-amz-target'] == 'TrentService.Encrypt'
+                { KeyId: input['KeyId'], CiphertextBlob: ["sealed:#{input['Plaintext'].unpack1('m0').reverse}"].pack('m0') }
+              elsif (sealed = input['CiphertextBlob'].unpack1('m0')).delete_prefix!('sealed:')
+                { KeyId: 'alias/app', Plaintext: [sealed.reverse].pack('m0') }
+              else
+                status = '400 Bad Request'
+                { __type: 'InvalidCiphertextException', message: 'not sealed here' }
+              end
+            text = JSON.generate(answer)
+            client.write "HTTP/1.1 #{status}\r\nContent-Type: application/x-amz-json-1.1\r\n" \
+                         "Content-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n#{text}"
+            client.close
+          end
+        end
+
+        kms = Aws::KMS::Client.new(
+          endpoint: "http://127.0.0.1:#{server.addr[1]}", region: 'eu-west-1', credentials: Aws::Credentials.new('AKID', 'secret'),
+          retry_limit: 0, http_open_timeout: 10, http_read_timeout: 10
+        )
+        secret = "\x00\xFFdata".b
+        sealed = kms.encrypt(key_id: 'alias/app', plaintext: secret).ciphertext_blob
+        raise "sealed: #{sealed.inspect}" unless sealed.b == "sealed:atad\xFF\x00".b
+        opened = kms.decrypt(ciphertext_blob: sealed)
+        raise "opened: #{opened.to_h.keys}" unless opened.plaintext.b == secret && opened.key_id == 'alias/app'
+
+        begin
+          kms.decrypt(ciphertext_blob: 'something else')
+        rescue Aws::KMS::Errors::InvalidCiphertextException => e
+          refused = e.message
+        end
+        raise "wrong ciphertext: #{refused.inspect}" unless refused == 'not sealed here'
+        expected = %w[Encrypt Decrypt Decrypt].map { |name| ['POST / HTTP/1.1', "TrentService.#{name}"] }
+        raise "requests: #{requests}" unless requests == expected
+        EOF
+
+update:
+  enabled: false
+  manual: true # the library we fetch uses a different version then the package version
+  github:
+    identifier: aws/aws-sdk-ruby
+
+var-transforms:
+  - from: ${{package.name}}
+    match: ^ruby(\d\.\d+)-.*
+    replace: $1
+    to: rubyMM

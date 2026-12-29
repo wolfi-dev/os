@@ -1,0 +1,147 @@
+package:
+  name: eigen-3.4
+  version: "3.4.1"
+  epoch: 0
+  description: "Eigen 3.4 is a C++ template library for linear algebra: matrices, vectors, numerical solvers, and related algorithms."
+  copyright:
+    # LGPL-2.1-only: unsupported/Eigen/src/IterativeSolvers/{ConstrainedConjGrad,IterationController}.h
+    - license: Apache-2.0 AND BSD-3-Clause AND LGPL-2.1-only AND Minpack AND MPL-2.0
+  dependencies:
+    provides:
+      - eigen=${{package.full-version}}
+
+vars:
+  glibc-version: "2.44"
+
+environment:
+  contents:
+    packages:
+      - build-base
+      - busybox
+      - glibc-${{vars.glibc-version}}-dev
+
+pipeline:
+  - uses: git-checkout
+    with:
+      expected-commit: d71c30c47858effcbd39967097a2d99ee48db464
+      repository: https://gitlab.com/libeigen/eigen
+      tag: ${{package.version}}
+      # Remove once a 3.4 release after 3.4.1 has this commit.
+      cherry-picks: |
+        3.4/28ded8800c26864e537852658428ab44c8399e87: 3.4.1 rejects min and max with a scalar of another type
+
+  # The compiled BLAS and LAPACK libraries would have the same unversioned
+  # sonames as the ones in the eigen package.
+  - uses: cmake/configure
+    with:
+      opts: |
+        -DEIGEN_BUILD_BLAS=OFF \
+        -DEIGEN_BUILD_LAPACK=OFF
+
+  - uses: cmake/build
+
+  - uses: cmake/install
+
+  # Upstream's own quick subset: compiling all 1063 tests takes over 25 minutes
+  # on 12 cores.
+  # TODO(upstream-tests bot): run the full suite if it fits the build budget.
+  - name: Build smoke tests
+    uses: cmake/build
+    with:
+      opts: --target buildsmoketests
+
+  - uses: upstream-tests/ctest
+    with:
+      args: -L smoketest
+
+  - uses: strip
+
+subpackages:
+  - name: ${{package.name}}-dev
+    description: Headers for Eigen 3.4
+    pipeline:
+      - uses: split/dev
+    dependencies:
+      provides:
+        - eigen-dev=${{package.full-version}}
+      runtime:
+        - ${{package.name}}
+    test:
+      environment:
+        contents:
+          packages:
+            - build-base
+            - cmake
+      pipeline:
+        - uses: test/pkgconf
+        - uses: test/tw/devpackage
+        - uses: test/tw/ldd-check
+        - name: Build and run a CMake project that asks for Eigen 3
+          runs: |
+            cat > main.cpp <<'EOT'
+            #include <Eigen/Dense>
+            #include <iostream>
+
+            int main() {
+              Eigen::Matrix2d a;
+              a << 2, 1, 1, 3;
+              Eigen::Vector2d x = a.colPivHouseholderQr().solve(Eigen::Vector2d(3, 5));
+              std::cout << EIGEN_WORLD_VERSION << '.' << EIGEN_MAJOR_VERSION << '.' << EIGEN_MINOR_VERSION << '\n';
+              // An int bound on a double array needs the cherry-pick.
+              Eigen::Vector2d clamped = x.array().max(1).min(2);
+              return x.isApprox(Eigen::Vector2d(0.8, 1.4)) && clamped.isApprox(Eigen::Vector2d(1, 1.4)) ? 0 : 1;
+            }
+            EOT
+            cat > CMakeLists.txt <<'EOT'
+            cmake_minimum_required(VERSION 3.10)
+            project(consumer CXX)
+            find_package(Eigen3 ${WANTED} REQUIRED NO_MODULE)
+            # eigen3_cmake_module in ROS reads these.
+            foreach(var EIGEN3_FOUND EIGEN3_INCLUDE_DIRS EIGEN3_VERSION_STRING)
+              if(NOT ${var})
+                message(FATAL_ERROR "Eigen3Config.cmake does not set ${var}")
+              endif()
+            endforeach()
+            add_executable(consumer main.cpp)
+            target_link_libraries(consumer Eigen3::Eigen)
+            EOT
+            for wanted in 3.3 3.4 ${{package.version}}; do
+              cmake -B "build-$wanted" -DWANTED="$wanted"
+              cmake --build "build-$wanted"
+              "./build-$wanted/consumer" | tee version.txt
+              grep -Fx "${{package.version}}" version.txt
+            done
+
+update:
+  enabled: true
+  ignore-regex-patterns:
+    - '-rc'
+  git:
+    tag-filter-prefix: "3.4."
+
+test:
+  environment:
+    contents:
+      packages:
+        - build-base
+        - ${{package.name}}-dev
+  pipeline:
+    - uses: test/tw/ldd-check
+    - name: Compile and run with pkg-config flags
+      runs: |
+        cat > sparse.cpp <<'EOT'
+        #include <Eigen/Sparse>
+        #include <unsupported/Eigen/MatrixFunctions>
+
+        int main() {
+          Eigen::SparseMatrix<double> a(2, 2);
+          a.insert(0, 0) = 4;
+          a.insert(1, 1) = 2;
+          Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver(a);
+          Eigen::VectorXd x = solver.solve(Eigen::Vector2d(8, 6));
+          Eigen::Matrix2d root = Eigen::Matrix2d(a).sqrt();
+          return x.isApprox(Eigen::Vector2d(2, 3)) && (root * root).isApprox(Eigen::Matrix2d(a)) ? 0 : 1;
+        }
+        EOT
+        g++ "$(pkg-config --cflags eigen3)" sparse.cpp -o sparse
+        ./sparse

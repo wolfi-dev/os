@@ -1,13 +1,18 @@
 package:
   name: confluent-common-docker
   version: 7.6.9
-  epoch: 9 # rebuild to restore dropped jars; raise jackson
+  epoch: 10 # zookeeper 3.8.8 via -Dzookeeper.version; raise jackson
   description: Confluent Commons with support for building and testing Docker images.
   copyright:
     - license: Apache-2.0
   resources:
     cpu: "1"
     memory: 6Gi
+
+vars:
+  # Used by the @import@pom bump and the -Dzookeeper.version override; keep them in step.
+  zookeeper-version: "3.8.8"
+  jackson-version: "2.21.10"
 
 environment:
   contents:
@@ -31,19 +36,32 @@ pipeline:
     with:
       deps: |-
         org.bitbucket.b_c@jose4j@0.9.6
-        org.apache.zookeeper@zookeeper@3.8.6@import@pom
+        org.apache.zookeeper@zookeeper@${{vars.zookeeper-version}}@import@pom
         commons-beanutils@commons-beanutils@1.11.0
-        com.fasterxml.jackson.core@jackson-core@2.18.12
-        com.fasterxml.jackson.core@jackson-databind@2.18.12
+        com.fasterxml.jackson.core@jackson-core@${{vars.jackson-version}}
+        com.fasterxml.jackson.core@jackson-databind@${{vars.jackson-version}}
+        com.fasterxml.jackson.core@jackson-annotations@2.21
       language: java
 
   - runs: |
       # Add missing repository to pom.xml to resolve 'io.confluent:common:pom'.
       sed -i '/<\/project>/i \  <repositories>\n    <repository>\n      <id>confluent</id>\n      <url>https://packages.confluent.io/maven/</url>\n    </repository>\n  </repositories>' pom.xml
-      mvn clean package -DskipTests
+      # zookeeper.version comes from io.confluent:common-parent, whose managed
+      # zookeeper entry excludes netty/logback. Override the property rather
+      # than pinning the dependency, so those exclusions stay in effect.
+      # The zookeeper @import@pom bump above does not set zookeeper's own
+      # version; it keeps zookeeper's managed versions (e.g. commons-cli 1.5.0).
+      mvn clean package -DskipTests -Dzookeeper.version=${{vars.zookeeper-version}}
       mkdir -p ${{targets.destdir}}/usr/share/java/cp-base-new
       mv /home/build/utility-belt/target/utility-belt-${{package.version}}.jar ${{targets.destdir}}/usr/share/java/cp-base-new/utility-belt.jar
       mv /home/build/docker-utils/target/docker-utils-*-jar-with-dependencies.jar ${{targets.destdir}}/usr/share/java/cp-base-new/docker-utils-jar-with-dependencies.jar
+      # Drift check: fail if the jar does not bundle the versions in vars (this
+      # jar once kept zookeeper 3.8.4 while the recipe asked for 3.8.6).
+      jar=${{targets.destdir}}/usr/share/java/cp-base-new/docker-utils-jar-with-dependencies.jar
+      unzip -p $jar META-INF/maven/org.apache.zookeeper/zookeeper/pom.properties | grep -Fx 'version=${{vars.zookeeper-version}}'
+      unzip -p $jar META-INF/maven/org.apache.zookeeper/zookeeper-jute/pom.properties | grep -Fx 'version=${{vars.zookeeper-version}}'
+      unzip -p $jar META-INF/maven/com.fasterxml.jackson.core/jackson-core/pom.properties | grep -Fx 'version=${{vars.jackson-version}}'
+      unzip -p $jar META-INF/maven/com.fasterxml.jackson.core/jackson-databind/pom.properties | grep -Fx 'version=${{vars.jackson-version}}'
 
 subpackages:
   # https://github.com/confluentinc/common-docker/tree/master/base
@@ -125,3 +143,35 @@ test:
           exit 1
         }
         echo "PASS: ClusterStatus class found and JAR is functional"
+    - name: Verify bundled CLIs start and the jackson YAML path works
+      runs: |
+        JAR=/usr/share/java/cp-base-new/docker-utils-jar-with-dependencies.jar
+
+        # --help exits 1 for these argparse4j CLIs, so check for the usage banner instead.
+        for cls in io.confluent.admin.utils.cli.KafkaReadyCommand \
+                   io.confluent.admin.utils.cli.ZookeeperReadyCommand \
+                   io.confluent.kafkaensure.cli.TopicEnsureCommand; do
+          out=$(java -cp "$JAR" "$cls" --help 2>&1 || true)
+          echo "$out" | grep -q '^usage:' || { echo "FAIL: $cls did not start"; echo "$out"; exit 1; }
+        done
+
+        # topic-ensure reads its spec through jackson-databind + jackson-dataformat-yaml.
+        work=$(mktemp -d)
+        printf 'topics:\n  - name: smoke\n    partitions: 1\n    replicationFactor: 1\n' > "$work/topics.yaml"
+        cat > "$work/Smoke.java" <<'EOF'
+        import com.fasterxml.jackson.databind.ObjectMapper;
+        import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+        import io.confluent.kafkaensure.TopicSpec;
+
+        public class Smoke {
+            public static void main(String[] args) throws Exception {
+                ObjectMapper m = new ObjectMapper(new YAMLFactory());
+                TopicSpec.Topics t = m.readValue(new java.io.File(args[0]), TopicSpec.Topics.class);
+                if (!"smoke".equals(t.topics().get(0).name())) throw new AssertionError(t);
+                m.writeValueAsString(t);
+                System.out.println("parsed " + t);
+            }
+        }
+        EOF
+        java -cp "$JAR" "$work/Smoke.java" "$work/topics.yaml"
+        echo "PASS: bundled CLIs start and the jackson YAML path works"

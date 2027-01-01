@@ -1,7 +1,7 @@
 package:
   name: tailscale
   version: "1.106.7"
-  epoch: 0 # GO-2026-7077
+  epoch: 1 # GO-2026-7077
   description: The easiest, most secure way to use WireGuard and 2FA.
   copyright:
     - license: BSD-3-Clause
@@ -16,13 +16,18 @@ package:
     cpu: "1"
     memory: 1Gi
 
+vars:
+  glibc-version: "2.44"
+
 environment:
   contents:
     packages:
       - bash
+      - build-base
       - busybox
       - ca-certificates-bundle
       - curl
+      - glibc-${{vars.glibc-version}}-dev
       - go-1.27
 
 pipeline:
@@ -42,9 +47,22 @@ pipeline:
 
   - runs: |
       go mod tidy
-      ./build_dist.sh tailscale.com/cmd/containerboot
-      ./build_dist.sh tailscale.com/cmd/${{package.name}}
-      ./build_dist.sh tailscale.com/cmd/${{package.name}}d
+
+      # Build static-PIE: external link with -static-pie keeps the binaries
+      # static (no PT_INTERP) while being position independent. netgo and
+      # osusergo avoid glibc NSS inside a static binary.
+      export CGO_ENABLED=1
+      # A later -ldflags overrides the one in build_dist.sh, so repeat its
+      # version stamping here.
+      eval "$(CGO_ENABLED=0 GOOS=$(go env GOHOSTOS) GOARCH=$(go env GOHOSTARCH) go run ./cmd/mkversion)"
+      : "${VERSION_LONG:?mkversion failed}" "${VERSION_SHORT:?mkversion failed}"
+      LDFLAGS="-X tailscale.com/version.longStamp=${VERSION_LONG} -X tailscale.com/version.shortStamp=${VERSION_SHORT} -linkmode=external -extldflags=-static-pie"
+
+      # Tags are passed explicitly as go build flags rather than relying on
+      # build_dist.sh reading TAGS from the environment.
+      ./build_dist.sh -buildmode=pie -tags netgo,osusergo -ldflags "$LDFLAGS" tailscale.com/cmd/containerboot
+      ./build_dist.sh -buildmode=pie -tags netgo,osusergo -ldflags "$LDFLAGS" tailscale.com/cmd/${{package.name}}
+      ./build_dist.sh -buildmode=pie -tags netgo,osusergo -ldflags "$LDFLAGS" tailscale.com/cmd/${{package.name}}d
       # The repo has a top-level ./k8s-operator/ directory of Kubernetes
       # manifests. build_dist.sh forwards args to `go build` without
       # adding -o, so `go build tailscale.com/cmd/k8s-operator` resolves
@@ -52,7 +70,7 @@ pipeline:
       #   build output "k8s-operator" already exists and is a directory
       # Pass -o explicitly to write the binary somewhere that doesn't
       # collide with the manifests directory.
-      TAGS=ts_kube,ts_package_container ./build_dist.sh -o /tmp/k8s-operator tailscale.com/cmd/k8s-operator
+      ./build_dist.sh -buildmode=pie -tags ts_kube,ts_package_container,netgo,osusergo -ldflags "$LDFLAGS" -o /tmp/k8s-operator tailscale.com/cmd/k8s-operator
 
   - runs: |
       install -Dm755 containerboot "${{targets.destdir}}"/usr/bin/containerboot
@@ -67,7 +85,20 @@ test:
     contents:
       packages:
         - ${{package.name}}-compat
+        - ${{package.name}}-containerboot
+        - ${{package.name}}-k8s-operator
+        - binutils
   pipeline:
+    - name: Verify static-PIE binaries
+      runs: |
+        for b in containerboot tailscale tailscaled k8s-operator; do
+          p=/usr/bin/$b
+          readelf -h "$p" | grep -E 'Type:' | grep -F 'DYN'
+          if readelf -l "$p" | grep -q INTERP; then
+            echo "$b has an INTERP segment (not static)"
+            exit 1
+          fi
+        done
     - uses: test/tw/ver-check
       with:
         bins: |

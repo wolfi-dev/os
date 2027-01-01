@@ -1,7 +1,7 @@
 package:
   name: qemu
-  version: "11.1.4"
-  epoch: 1 # add edk2-aarch64-compact; split data/tools/dev out of the main package; drop unbuilt-target firmware
+  version: "11.2.0"
+  epoch: 0 # add edk2-aarch64-compact; split data/tools/dev out of the main package; drop unbuilt-target firmware
   description: "fast processor emulator"
   copyright:
     - license: GPL-2.0
@@ -68,7 +68,7 @@ pipeline:
   - uses: git-checkout
     with:
       repository: https://github.com/qemu/qemu
-      expected-commit: d82d183997549b1c62836a19621dad1cb48fbaf5
+      expected-commit: 88504569ca0b866453260fbc01f7990bbbf40b47
       tag: v${{package.version}}
 
   # LTO off: QEMU's --enable-lto (meson b_lto, GCC -flto=auto) was tried on
@@ -130,21 +130,19 @@ pipeline:
       # Firmware, ROMs and device trees for targets outside --target-list
       # (x86_64-softmmu,aarch64-softmmu). QEMU installs every blob regardless
       # of the target list. Nothing in either emulator loads these:
-      #   edk2 arm (32-bit), riscv, loongarch64 and their descriptors; alpha
-      #   palcode; hppa; ppc (openbios, slof, skiboot, pnv-pnor, vof, u-boot
-      #   e500/sam460, qemu_vga.ndrv); riscv opensbi; s390; sparc
+      #   edk2 riscv64, loongarch64 and their descriptors; alpha
+      #   palcode; hexagon; hppa; ppc (openbios, slof, skiboot, pnv-pnor,
+      #   vof, u-boot e500/sam460, qemu_vga.ndrv); riscv opensbi; s390; sparc
       #   (cgthree/tcx); the Windows-installer bitmap; dtb/ (ppc440, pegasos,
       #   microblaze boards).
-      # Kept on purpose: edk2-i386-* (libvirt runs i686 guests with
-      # qemu-system-x86_64), npcm7xx/npcm8xx and ast27x0 boot ROMs (arm
+      # Kept on purpose: npcm7xx/npcm8xx and ast27x0 boot ROMs (arm
       # machines in qemu-system-aarch64), pxe-*.rom and vgabios-qxl/virtio
       # (loaded by names built at runtime, by older machine types/modules).
       cd ${{targets.destdir}}/usr/share/qemu
-      rm -f edk2-arm-code.fd \
-            edk2-riscv-code.fd edk2-riscv-vars.fd \
+      rm -f edk2-riscv64-code.fd edk2-riscv64-vars.fd \
             edk2-loongarch64-code.fd edk2-loongarch64-vars.fd \
-            firmware/60-edk2-arm.json firmware/60-edk2-riscv64.json \
-            firmware/60-edk2-loongarch64.json \
+            firmware/60-edk2-riscv64.json firmware/60-edk2-loongarch64.json \
+            hexagon_booter_* hexagon_loadlinux_* hexagon-hypervisor-license.txt \
             palcode-clipper hppa-firmware.img \
             openbios-ppc slof.bin skiboot.lid pnv-pnor.bin vof.bin vof-nvram.bin \
             u-boot.e500 u-boot-sam460.bin qemu_vga.ndrv \
@@ -392,18 +390,54 @@ subpackages:
           mv "${{targets.destdir}}"/usr/share/qemu/edk2-x86_64-code.fd "${{targets.subpkgdir}}"/usr/share/qemu/
           mv "${{targets.destdir}}"/usr/share/qemu/edk2-x86_64-secure-code.fd "${{targets.subpkgdir}}"/usr/share/qemu/
 
+          # 11.2 dropped edk2-i386-vars.fd with the 32-bit edk2 builds
+          # (https://github.com/qemu/qemu/commit/403337f1e661af405a7f0ce4d0a95f3017ceff93),
+          # but its x86_64 descriptors still name it as their nvram-template
+          # and no other x86 variable store is shipped. Drop this once
+          # upstream ships an x86 store again.
+          # The code images are the 4 MiB flash minus its variable store. A
+          # blank (all 0xFF) store is not enough: OVMF then hangs before it
+          # prints anything. Build the store that edk2's
+          # OvmfPkg/Include/Fdf/VarStore.fdf.inc
+          # describes: a 0x84000 byte store whose first 0x40000 bytes are the
+          # live variable area (firmware volume header, then an empty
+          # authenticated variable store header), followed by the fault
+          # tolerant write working block header at 0x41000, everything else
+          # 0xFF. Both code images must leave the same room, since they
+          # share this store.
+          vars="${{targets.subpkgdir}}"/usr/share/qemu/edk2-i386-vars.fd
+          code_size=$(stat -c %s "${{targets.subpkgdir}}"/usr/share/qemu/edk2-x86_64-code.fd)
+          secure_size=$(stat -c %s "${{targets.subpkgdir}}"/usr/share/qemu/edk2-x86_64-secure-code.fd)
+          [ "$code_size" -eq "$secure_size" ]
+          [ "$((4194304 - code_size))" -eq 540672 ]
+          head -c 540672 /dev/zero | tr '\0' '\377' > "$vars"
+          put() { printf "$(echo "$2" | sed 's/../\\x&/g')" | dd of="$vars" bs=1 seek="$1" conv=notrunc 2>/dev/null; }
+          # zero vector, FV GUID, FvLength, _FVH, attributes
+          put 0 "00000000000000000000000000000000"
+          put 16 "8d2bf1ff96768b4ca9852747075b4f50"
+          put 32 "00400800000000005f465648fffe0400"
+          # header length, checksum, revision, block map (0x84 x 4 KiB)
+          put 48 "4800afb8000000028400000000100000"
+          # block map terminator, authenticated variable store GUID
+          put 64 "0000000000000000782cf3aa7b949a43"
+          # rest of the GUID, variable store size, format, state
+          put 80 "a1802e144ec37792b8ff03005afe0000"
+          put 96 "00000000"
+          # fault tolerant write working block header
+          put 266240 "2b29589e687c7d49a0ce6500fd9f1b95"
+          put 266256 "2caf2c64feffffffe00f000000000000"
+          # the sha256 of the edk2-i386-vars.fd that QEMU 11.1.4 ships
+          echo "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e  $vars" | sha256sum -c -
           # i386 vars are same as format as x86_64, but this is easier for consumer.
-          cp "${{targets.destdir}}"/usr/share/qemu/edk2-i386-vars.fd "${{targets.subpkgdir}}"/usr/share/qemu/edk2-x86_64-vars.fd
+          cp "$vars" "${{targets.subpkgdir}}"/usr/share/qemu/edk2-x86_64-vars.fd
 
-          # the i386 firmware too: libvirt runs i686 guests with
-          # qemu-system-x86_64, and the x86_64 descriptors name edk2-i386-vars.fd
-          for f in edk2-i386-code.fd edk2-i386-secure-code.fd edk2-i386-vars.fd; do
-            mv "${{targets.destdir}}"/usr/share/qemu/$f "${{targets.subpkgdir}}"/usr/share/qemu/
-          done
           # the descriptors live with the firmware they name, so installing
-          # this package alone gives libvirt working UEFI auto-selection
+          # this package alone gives libvirt working UEFI auto-selection.
+          # Leave the edk2-i386-vars.fd name in them: libvirt records it in
+          # each guest it defines, and does not start the guest again when
+          # no descriptor names that file.
           mkdir -p "${{targets.subpkgdir}}"/usr/share/qemu/firmware
-          for d in 50-edk2-i386-secure 50-edk2-x86_64-secure 60-edk2-i386 60-edk2-x86_64; do
+          for d in 50-edk2-x86_64-secure 60-edk2-x86_64; do
             mv "${{targets.destdir}}"/usr/share/qemu/firmware/$d.json "${{targets.subpkgdir}}"/usr/share/qemu/firmware/
           done
     test:
@@ -419,13 +453,27 @@ subpackages:
               /usr/share/qemu/edk2-x86_64-code.fd
               /usr/share/qemu/edk2-x86_64-secure-code.fd
               /usr/share/qemu/edk2-x86_64-vars.fd
-              /usr/share/qemu/edk2-i386-code.fd
-              /usr/share/qemu/edk2-i386-secure-code.fd
               /usr/share/qemu/edk2-i386-vars.fd
-              /usr/share/qemu/firmware/50-edk2-i386-secure.json
               /usr/share/qemu/firmware/50-edk2-x86_64-secure.json
-              /usr/share/qemu/firmware/60-edk2-i386.json
               /usr/share/qemu/firmware/60-edk2-x86_64.json
+        - name: "variable store fills the flash left by the code images"
+          runs: |
+            for c in code secure-code; do
+              [ $(( $(stat -c %s /usr/share/qemu/edk2-x86_64-$c.fd) + $(stat -c %s /usr/share/qemu/edk2-x86_64-vars.fd) )) -eq 4194304 ]
+            done
+            echo "PASS: code + vars = 4 MiB"
+        - name: "no 32-bit firmware or descriptors are shipped"
+          runs: |
+            # upstream dropped the ia32 edk2 binaries in 11.2
+            for f in /usr/share/qemu/edk2-i386-code.fd \
+                     /usr/share/qemu/edk2-i386-secure-code.fd; do
+              if [ -e "$f" ]; then echo "FAIL: $f is shipped"; exit 1; fi
+            done
+            if ls /usr/share/qemu/firmware/*i386*.json 2>/dev/null; then
+              echo "FAIL: i386 firmware descriptors are shipped"
+              exit 1
+            fi
+            echo "PASS: no 32-bit firmware"
         - name: "every installed firmware descriptor resolves"
           runs: |
             set -euo pipefail
@@ -439,7 +487,7 @@ subpackages:
               done
               n=$((n+1))
             done
-            [ "$n" -eq 4 ] || { echo "FAIL: expected 4 descriptors, found $n"; exit 1; }
+            [ "$n" -eq 2 ] || { echo "FAIL: expected 2 descriptors, found $n"; exit 1; }
             echo "PASS: $n descriptors resolve"
         - name: "OVMF from the x86_64 descriptor boots to the UEFI boot manager"
           runs: |
@@ -567,12 +615,11 @@ subpackages:
           qemu_img="$PWD"/build/qemu/qemu-img
           src="${{targets.destdir}}"/usr/share/qemu
           "$qemu_img" convert -f raw -O qcow2 "$src"/edk2-aarch64-code.fd "$share"/edk2-aarch64-code.qcow2
-          "$qemu_img" convert -f raw -O qcow2 "$src"/edk2-arm-vars.fd "$share"/edk2-aarch64-vars.qcow2
+          "$qemu_img" convert -f raw -O qcow2 "$src"/edk2-aarch64-vars.fd "$share"/edk2-aarch64-vars.qcow2
 
-          # a different name from 60-edk2-aarch64.json avoids a file conflict;
-          # upstream points nvram-template at edk2-arm-vars.fd, not shipped
+          # a different name from 60-edk2-aarch64.json avoids a file conflict
           sed -e 's|/usr/share/qemu/edk2-aarch64-code.fd|/usr/share/qemu/edk2-aarch64-code.qcow2|' \
-              -e 's|/usr/share/qemu/edk2-arm-vars.fd|/usr/share/qemu/edk2-aarch64-vars.qcow2|' \
+              -e 's|/usr/share/qemu/edk2-aarch64-vars.fd|/usr/share/qemu/edk2-aarch64-vars.qcow2|' \
               -e 's|"format": *"raw"|"format": "qcow2"|' \
               "$src"/firmware/60-edk2-aarch64.json \
               > "$share"/firmware/59-edk2-aarch64-compact.json
@@ -648,18 +695,11 @@ subpackages:
           mkdir -p "${{targets.subpkgdir}}"/usr/share/qemu
           mv "${{targets.destdir}}"/usr/share/qemu/edk2-aarch64-code.fd "${{targets.subpkgdir}}"/usr/share/qemu/
 
-          # arm vars are same as format as aarch64; the 32-bit arm firmware
-          # itself is not shipped (no qemu-system-arm is built), so take the
-          # vars template under its aarch64 name instead of copying it
-          mv "${{targets.destdir}}"/usr/share/qemu/edk2-arm-vars.fd "${{targets.subpkgdir}}"/usr/share/qemu/edk2-aarch64-vars.fd
+          mv "${{targets.destdir}}"/usr/share/qemu/edk2-aarch64-vars.fd "${{targets.subpkgdir}}"/usr/share/qemu/
 
-          # the descriptor lives with the firmware it names; upstream points
-          # its nvram-template at edk2-arm-vars.fd, which is not shipped
+          # the descriptor lives with the firmware it names
           mkdir -p "${{targets.subpkgdir}}"/usr/share/qemu/firmware
-          sed 's|/usr/share/qemu/edk2-arm-vars.fd|/usr/share/qemu/edk2-aarch64-vars.fd|' \
-            "${{targets.destdir}}"/usr/share/qemu/firmware/60-edk2-aarch64.json \
-            > "${{targets.subpkgdir}}"/usr/share/qemu/firmware/60-edk2-aarch64.json
-          rm "${{targets.destdir}}"/usr/share/qemu/firmware/60-edk2-aarch64.json
+          mv "${{targets.destdir}}"/usr/share/qemu/firmware/60-edk2-aarch64.json "${{targets.subpkgdir}}"/usr/share/qemu/firmware/
           grep -q edk2-aarch64-vars.fd "${{targets.subpkgdir}}"/usr/share/qemu/firmware/60-edk2-aarch64.json
     test:
       environment:
@@ -884,9 +924,12 @@ subpackages:
           runs: |
             set -euo pipefail
             cd /usr/share/qemu
-            for f in edk2-arm-code.fd edk2-arm-vars.fd edk2-riscv-code.fd \
+            for f in edk2-arm-code.fd edk2-arm-vars.fd edk2-riscv64-code.fd \
+                     edk2-i386-code.fd edk2-i386-vars.fd \
                      edk2-loongarch64-code.fd openbios-ppc slof.bin s390-ccw.img \
-                     palcode-clipper hppa-firmware.img opensbi-riscv64-generic-fw_dynamic.bin \
+                     palcode-clipper hppa-firmware.img hexagon-hypervisor-license.txt \
+                     hexagon_booter_qcs6490_cdsp hexagon_loadlinux_qcs6490_cdsp \
+                     opensbi-riscv64-generic-fw_dynamic.bin \
                      dtb firmware; do
               if [ -e "$f" ]; then echo "FAIL: $f is shipped"; exit 1; fi
             done
@@ -1156,7 +1199,7 @@ test:
           done
           n=$((n+1))
         done
-        [ "$n" -eq 5 ] || { echo "FAIL: expected 5 descriptors, found $n"; exit 1; }
+        [ "$n" -eq 3 ] || { echo "FAIL: expected 3 descriptors, found $n"; exit 1; }
         echo "PASS: $n descriptors resolve"
 
 update:

@@ -1,12 +1,12 @@
 package:
   name: libkrunfw
-  version: "5.6.5"
-  epoch: 0 # hold updates at 5.x until libkrun 2.x
+  version: "6.1.1"
+  epoch: 0
   description: Dynamic library bundling a Linux kernel for use by libkrun
   copyright:
     - license: GPL-2.0-only AND LGPL-2.1-only
   dependencies:
-    # Outrank ${{package.name}}-microvm, which provides this same name at the
+    # Outrank ${{package.name}}-${{vars.abi-version}}-microvm, which provides this same name at the
     # same version. Without this, apk has no rule preferring the package
     # actually named libkrunfw over one that merely provides it, and `apk add
     # libkrunfw` resolves arbitrarily.
@@ -19,32 +19,21 @@ package:
     memory: 2Gi
 
 vars:
-  # IMPORTANT: kernel-version MUST match the value of KERNEL_VERSION in
-  # libkrunfw's upstream Makefile for the tag we're building. Each libkrunfw
-  # release pins exactly one kernel version (libkrunfw's job is to bake that
-  # kernel into a .so). When bumping `package.version`, you MUST also:
-  #   1. Read `KERNEL_VERSION = linux-X.Y.Z` from the upstream Makefile.
-  #   2. Set kernel-version below to "X.Y.Z".
-  #   3. Update expected-sha256 in the `fetch` step from
-  #      https://cdn.kernel.org/pub/linux/kernel/v<major>.x/sha256sums.asc
+  # IMPORTANT: abi-version, kernel-version and lib-version MUST match
+  # ABI_VERSION, KERNEL_VERSION and FULL_VERSION in libkrunfw's upstream
+  # Makefile for the tag we're building. Since 6.x, upstream builds the kernel
+  # from the libkrun/linux tag v<FULL_VERSION>-<KERNEL_VERSION> (patches
+  # already applied) instead of a kernel.org tarball plus patches. When
+  # bumping `package.version`, you MUST also:
+  #   1. Read those three values from the upstream Makefile.
+  #   2. Set the vars below.
+  #   3. Update expected-commit of the libkrun/linux checkout below.
   # A build-time assertion below catches forgotten updates.
-  kernel-version: "6.12.115"
+  abi-version: "6"
+  kernel-version: "7.3.8"
   python-version: "3.13"
-  # IMPORTANT: lib-version MUST match the value of FULL_VERSION in the
-  # upstream Makefile for the tag we're building. This is the version used
-  # in the library filename (libkrunfw.so.<lib-version>), which may differ
-  # from package.version (the git tag version). When bumping package.version,
-  # check `FULL_VERSION = X.Y.Z` in the upstream Makefile and update this.
-  lib-version: "5.6.5"
+  lib-version: "6.1.1"
   openssl-version: "4.0"
-
-# Derive the kernel.org URL major-version segment (e.g. "6" from "6.12.87") so
-# the `fetch` URI updates automatically if kernel-version ever crosses a major.
-var-transforms:
-  - from: ${{vars.kernel-version}}
-    match: ^(\d+)\..*
-    replace: $1
-    to: kernel-major
 
 environment:
   contents:
@@ -94,68 +83,46 @@ pipeline:
     with:
       repository: https://github.com/libkrun/libkrunfw
       tag: v${{package.version}}
-      expected-commit: b244d6177037fabd75518f1a95cc2d7fcedd258a
+      expected-commit: 01b998d40d69b9386093a3d11bd75d19a988c463
 
-  - uses: fetch # blocked-bootstrap-complex: libkrunfw needs a specific kernel version, expects tarball.
+  # Upstream's Makefile would `git clone` this tree at build time; check it
+  # out here instead so the source is pinned to a commit. Its directory name
+  # is upstream's KERNEL_SOURCES, so make finds it and skips the clone.
+  - uses: git-checkout
     with:
-      uri: https://cdn.kernel.org/pub/linux/kernel/v${{vars.kernel-major}}.x/linux-${{vars.kernel-version}}.tar.xz
-      expected-sha256: 0ec90fe4b20422b1b664b77e6d2dde22b40bd41e7eb2cad8ac8739a4749cb1bb
-      extract: false
-      delete: false
+      repository: https://github.com/libkrun/linux
+      tag: v${{vars.lib-version}}-${{vars.kernel-version}}
+      expected-commit: b950734b8c1c191ad13e7e23e46eb1ac686a20b3
+      destination: linux-v${{vars.lib-version}}-${{vars.kernel-version}}
 
-  - name: Stage pre-fetched kernel tarball
+  - name: Check vars against the upstream Makefile and configure the kernel
     runs: |
-      # Assert our pinned kernel-version matches what upstream's Makefile
-      # expects. If they diverge, fail loudly here instead of in the kernel
-      # build (where the error would be a sandboxed curl failure).
-      expected="linux-${{vars.kernel-version}}"
-      actual=$(awk -F'= *' '/^KERNEL_VERSION/{print $2; exit}' Makefile)
-      # Older upstream Makefiles spell it "linux-X.Y.Z", newer ones plain
-      # "X.Y.Z"; normalize to the "linux-" form either way.
-      actual="linux-${actual#linux-}"
-      if [ "$expected" != "$actual" ]; then
-        new_ver=${actual#linux-}
-        new_major=${new_ver%%.*}
-        tarball_url="https://cdn.kernel.org/pub/linux/kernel/v${new_major}.x/${actual}.tar.xz"
-        shasums_url="https://cdn.kernel.org/pub/linux/kernel/v${new_major}.x/sha256sums.asc"
-        # Look up the new sha256 directly from kernel.org if we can reach it.
-        # melange's bubblewrap runs: steps DO have network, so this usually
-        # works; if it doesn't (offline build, transient failure), we fall
-        # back to printing the command for the user to run themselves.
-        new_sha=$(curl --max-time 5 -sSL "$shasums_url" 2>/dev/null \
-                  | awk -v f="${actual}.tar.xz" '$2 == f {print $1; exit}')
-        {
-          echo "ERROR: kernel version drift between libkrunfw.yaml and upstream Makefile"
-          echo "  libkrunfw.yaml vars.kernel-version => $expected"
-          echo "  upstream Makefile KERNEL_VERSION   => $actual"
-          echo ""
-          echo "To fix, set vars.kernel-version: \"${new_ver}\" in libkrunfw.yaml"
-          echo "(the kernel.org URL major segment is derived via var-transforms)."
-          echo ""
-          if [ -n "$new_sha" ]; then
-            echo "Then set the fetch step's expected-sha256 to:"
-            echo "  ${new_sha}"
-            echo "(looked up from ${shasums_url})"
-          else
-            echo "Then update the fetch step's expected-sha256, sha256 from:"
-            echo "  curl -sSL ${shasums_url} | grep -F ${actual}.tar.xz"
-            echo "(tarball: ${tarball_url})"
-          fi
-        } >&2
-        exit 1
-      fi
-      mkdir -p tarballs
-      mv linux-${{vars.kernel-version}}.tar.xz tarballs/
+      # Assert our vars match what upstream's Makefile expects. If they
+      # diverge, fail loudly here instead of later in the build.
+      fail=0
+      for pair in ABI_VERSION=${{vars.abi-version}} KERNEL_VERSION=${{vars.kernel-version}} FULL_VERSION=${{vars.lib-version}}; do
+        key=${pair%%=*}
+        want=${pair#*=}
+        got=$(awk -F'= *' -v k="$key" '$1 ~ "^"k" *$" {print $2; exit}' Makefile)
+        if [ "$want" != "$got" ]; then
+          echo "ERROR: upstream Makefile has $key = $got, libkrunfw.yaml has $want" >&2
+          fail=1
+        fi
+      done
+      [ "$fail" -eq 0 ] || exit 1
+      # The Makefile's KERNEL_SOURCES rule does this right after its clone;
+      # it is skipped because the directory already exists.
+      KSRC=linux-v${{vars.lib-version}}-${{vars.kernel-version}}
+      cp "config-libkrunfw_$(uname -m)" "$KSRC/.config"
+      (cd "$KSRC" && make olddefconfig)
 
   - name: Build the stock (upstream-config) libkrunfw library
     runs: |
-      # The upstream `all` target drives the whole chain: extract the tarball,
-      # apply libkrunfw's patches, copy the per-arch base config to .config,
-      # run olddefconfig, build the kernel, bundle it via bin2cbundle.py, and
-      # link libkrunfw.so. We deliberately build the kernel with the config
-      # exactly as upstream ships it - no fragments layered on top. The
-      # ${{package.name}}-microvm subpackage rebuilds with our extra config
-      # (9p + in-guest Docker networking).
+      # The upstream `all` target builds the kernel, bundles it via
+      # bin2cbundle.py, and links libkrunfw.so. We deliberately build the
+      # kernel with the config exactly as upstream ships it - no fragments
+      # layered on top. The ${{package.name}}-${{vars.abi-version}}-microvm subpackage rebuilds
+      # with our extra config (9p + in-guest Docker networking).
       make -j$(nproc) PREFIX=/usr LIBDIR_Linux=lib
 
   - runs: |
@@ -181,9 +148,11 @@ subpackages:
   # same SONAME and file path as the stock package, but with extra kernel
   # config compiled in. This is a drop-in alternative to ${{package.name}} (it
   # provides + replaces it), so an image installs EITHER ${{package.name}} OR
-  # ${{package.name}}-microvm, never both. libkrun loads libkrunfw.so.5 by
-  # SONAME at runtime, so swapping in this package changes the guest kernel
-  # without rebuilding libkrun.
+  # ${{package.name}}-${{vars.abi-version}}-microvm, never both. No libkrun in this tree loads
+  # libkrunfw.so.${{vars.abi-version}} yet: this is for the upcoming libkrun 2.x,
+  # which loads it by SONAME at runtime, so swapping in this package will change
+  # the guest kernel without rebuilding libkrun. Until then microvm uses
+  # libkrunfw-microvm from libkrunfw-5 (the 5.x kernel, libkrunfw.so.5).
   #
   # provider-priority is deliberately below ${{package.name}}'s, so this is an
   # acceptable provider of ${{package.name}} but never the default one: asking
@@ -202,7 +171,7 @@ subpackages:
   #     types, BTF), so falco/tetragon/cilium-class workloads can load and
   #     attach against this kernel like they do against the qemu and
   #     firecracker flavors.
-  - name: ${{package.name}}-microvm
+  - name: ${{package.name}}-${{vars.abi-version}}-microvm
     description: ${{package.name}} with support for microvm's needs (9p + iptables/netfilter + sysrq + eBPF observability)
     dependencies:
       provides:
@@ -214,12 +183,12 @@ subpackages:
       - name: Rebuild the bundled kernel with the microvm config fragment
         runs: |
           # The stock build already ran in this workspace; its files were
-          # captured into the main package's destdir. Clean the in-tree build
-          # artifacts (the linux-v${{vars.lib-version}}-${{vars.kernel-version}} source tree,
-          # kernel.c, and the stock libkrunfw.so) so we get a fresh kernel
-          # tree to reconfigure. `make clean` keeps the staged tarball under
-          # tarballs/, so the re-extract below does not re-download anything.
-          make clean
+          # captured into the main package's destdir. Remove the stock bundle
+          # (kernel.c and libkrunfw.so) so make relinks around the rebuilt
+          # kernel. Not `make clean`: it deletes the kernel tree, which the
+          # Makefile would then re-clone from the network. The kernel tree is
+          # reconfigured in place below and rebuilt incrementally.
+          rm -f kernel.c libkrunfw.so*
 
           # config fragment, layered on top of libkrunfw's per-arch base
           # config via merge_config.sh below. Everything is =y because the
@@ -251,6 +220,8 @@ subpackages:
           # taking the k3s control plane down with it. Enable both paths plus
           # bridge/veth. Note there is no CONFIG_NFT_CHAIN_NAT to set: the
           # symbol is gone in 6.x and nft_chain_nat.o is built by NFT_NAT.
+          # In the 7.x kernel the legacy tables also sit behind
+          # NETFILTER_XTABLES_LEGACY and IP_NF_IPTABLES_LEGACY.
           #
           # All four IPv4 tables are needed, not just filter+nat: dockerd
           # programs `raw` (its DIRECT ACCESS FILTERING drop rules) and
@@ -310,6 +281,8 @@ subpackages:
           CONFIG_NF_CONNTRACK=y
           CONFIG_NF_NAT=y
           CONFIG_NETFILTER_XTABLES=y
+          CONFIG_NETFILTER_XTABLES_LEGACY=y
+          CONFIG_IP_NF_IPTABLES_LEGACY=y
           CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
           CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
           CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
@@ -358,13 +331,15 @@ subpackages:
           CONFIG_DEBUG_INFO_BTF=y
           EOF
 
-          # Re-extract+patch+base-config+olddefconfig (upstream KERNEL_SOURCES
-          # rule), then merge our fragment with olddefconfig semantics:
-          # preserve all of the base config's decisions and only fill defaults
-          # for symbols newly made visible by our fragment.
+          # Reset to the base config + olddefconfig (what upstream's
+          # KERNEL_SOURCES rule does), then merge our fragment with
+          # olddefconfig semantics: preserve all of the base config's
+          # decisions and only fill defaults for symbols newly made visible by
+          # our fragment.
           # Upstream's KERNEL_SOURCES is linux-v$(FULL_VERSION)-$(KERNEL_VERSION).
-          make -j$(nproc) LOCALVERSION= linux-v${{vars.lib-version}}-${{vars.kernel-version}}
           KSRC=linux-v${{vars.lib-version}}-${{vars.kernel-version}}
+          cp "config-libkrunfw_$(uname -m)" "$KSRC/.config"
+          (cd "$KSRC" && make olddefconfig)
           (cd "$KSRC" && ./scripts/kconfig/merge_config.sh -m .config ../microvm.cfg)
           (cd "$KSRC" && make olddefconfig)
 
@@ -426,8 +401,8 @@ subpackages:
         - name: Verify SONAME and symlinks
           runs: |
             test -f /usr/lib/libkrunfw.so.${{vars.lib-version}}
-            test -L /usr/lib/libkrunfw.so.5
-            readlink /usr/lib/libkrunfw.so.5 | grep -F libkrunfw.so.${{vars.lib-version}}
+            test -L /usr/lib/libkrunfw.so.${{vars.abi-version}}
+            readlink /usr/lib/libkrunfw.so.${{vars.abi-version}} | grep -F libkrunfw.so.${{vars.lib-version}}
         - name: Verify the bundled kernel is the microvm one
           runs: |
             # bin2cbundle.py embeds the kernel image in the .so as a plain
@@ -436,17 +411,17 @@ subpackages:
             # `uname -r` reports in a guest booted on this library -- so this
             # asserts a guest can tell this kernel from the stock one.
             rel="${{vars.kernel-version}}-r${{package.epoch}}-microvm"
-            if ! grep -qF "Linux version ${rel} " /usr/lib/libkrunfw.so.5; then
+            if ! grep -qF "Linux version ${rel} " /usr/lib/libkrunfw.so.${{vars.abi-version}}; then
               echo "bundled kernel is not ${rel}:" >&2
-              strings /usr/lib/libkrunfw.so.5 | grep -m1 "^Linux version " >&2
+              strings /usr/lib/libkrunfw.so.${{vars.abi-version}} | grep -m1 "^Linux version " >&2
               exit 1
             fi
         - name: Verify exported symbols
           runs: |
             for sym in krunfw_get_kernel krunfw_get_version; do
-              if ! nm -D --defined-only /usr/lib/libkrunfw.so.5 | grep -qw "$sym"; then
+              if ! nm -D --defined-only /usr/lib/libkrunfw.so.${{vars.abi-version}} | grep -qw "$sym"; then
                 echo "Missing symbol: $sym"
-                nm -D --defined-only /usr/lib/libkrunfw.so.5 || true
+                nm -D --defined-only /usr/lib/libkrunfw.so.${{vars.abi-version}} || true
                 exit 1
               fi
             done
@@ -475,16 +450,18 @@ subpackages:
                 return 0;
             }
             EOF
-            cc -o /tmp/krunfw_test /tmp/krunfw_test.c /usr/lib/libkrunfw.so.5
+            cc -o /tmp/krunfw_test /tmp/krunfw_test.c /usr/lib/libkrunfw.so.${{vars.abi-version}}
             /tmp/krunfw_test
 
   # The reconfigured kernel image, shipped as plain data so a host that cannot
   # compile a Linux kernel can still assemble its own libkrunfw around it.
   #
-  # macOS is the motivating consumer. libkrun there drives
-  # Hypervisor.framework and dlopen()s libkrunfw.5.dylib by name, resolving a
-  # single symbol (krunfw_get_kernel) -- so replacing the guest kernel never
-  # means rebuilding libkrun. But Homebrew ships stock libkrunfw, so every
+  # macOS is the motivating consumer, once libkrun 2.x lands there: libkrun
+  # 2.x drives Hypervisor.framework and is to dlopen()
+  # libkrunfw.${{vars.abi-version}}.dylib by name, resolving a single symbol
+  # (krunfw_get_kernel) -- so replacing the guest kernel never means
+  # rebuilding libkrun. Until then, libkrunfw-microvm-image from libkrunfw-5
+  # carries the 5.x kernel. But Homebrew ships stock libkrunfw, so every
   # feature needing the config above fails on a Mac. Upstream cannot help
   # directly: its Makefile's darwin path shells out to ./build_on_krunvm.sh,
   # i.e. it needs a libkrun VM in order to build the kernel for libkrun.
@@ -500,12 +477,12 @@ subpackages:
   # to answer "which options does this kernel actually carry" without booting
   # it.
   #
-  # ORDERING: this must stay after ${{package.name}}-microvm. That
+  # ORDERING: this must stay after ${{package.name}}-${{vars.abi-version}}-microvm. That
   # subpackage's pipeline is what leaves the reconfigured kernel tree in the
-  # workspace, and it opens with `make clean` -- so any subpackage cleaning or
+  # workspace, and it reconfigures the kernel tree in place -- so any subpackage cleaning or
   # rebuilding in between would leave this shipping the wrong kernel, or none.
-  - name: ${{package.name}}-microvm-image
-    description: Kernel image and resolved config from ${{package.name}}-microvm, for assembling libkrunfw on hosts that cannot build a Linux kernel
+  - name: ${{package.name}}-${{vars.abi-version}}-microvm-image
+    description: Kernel image and resolved config from ${{package.name}}-${{vars.abi-version}}-microvm, for assembling libkrunfw on hosts that cannot build a Linux kernel
     pipeline:
       - name: Install the microvm kernel image and its resolved config
         runs: |
@@ -573,11 +550,6 @@ update:
   github:
     identifier: libkrun/libkrunfw
     strip-prefix: v
-  # libkrunfw 6.x breaks the ABI and targets libkrun 2.x, whose TSI is
-  # incompatible with libkrun 1.x. libkrun 1.x dlopens libkrunfw.so.5, so stay
-  # on 5.x until os/libkrun.yaml moves to a 2.x release.
-  ignore-regex-patterns:
-    - ^6\.
 
 test:
   environment:
@@ -589,14 +561,14 @@ test:
     - name: Verify SONAME and symlinks
       runs: |
         test -f /usr/lib/libkrunfw.so.${{vars.lib-version}}
-        test -L /usr/lib/libkrunfw.so.5
-        readlink /usr/lib/libkrunfw.so.5 | grep -F libkrunfw.so.${{vars.lib-version}}
+        test -L /usr/lib/libkrunfw.so.${{vars.abi-version}}
+        readlink /usr/lib/libkrunfw.so.${{vars.abi-version}} | grep -F libkrunfw.so.${{vars.lib-version}}
     - name: Verify exported symbols
       runs: |
         for sym in krunfw_get_kernel krunfw_get_version; do
-          if ! nm -D --defined-only /usr/lib/libkrunfw.so.5 | grep -F "$sym"; then
+          if ! nm -D --defined-only /usr/lib/libkrunfw.so.${{vars.abi-version}} | grep -F "$sym"; then
             echo "Missing symbol: $sym"
-            nm -D --defined-only /usr/lib/libkrunfw.so.5
+            nm -D --defined-only /usr/lib/libkrunfw.so.${{vars.abi-version}}
             exit 1
           fi
         done
@@ -625,5 +597,5 @@ test:
             return 0;
         }
         EOF
-        cc -o /tmp/krunfw_test /tmp/krunfw_test.c /usr/lib/libkrunfw.so.5
+        cc -o /tmp/krunfw_test /tmp/krunfw_test.c /usr/lib/libkrunfw.so.${{vars.abi-version}}
         /tmp/krunfw_test
